@@ -99,7 +99,9 @@ func (n *Names) Encrypt(iv [16]byte, name string) (string, error) {
 
 // Decrypt reverses Encrypt, authenticating the name.
 func (n *Names) Decrypt(iv [16]byte, enc string) (string, error) {
-	raw, err := base64.RawURLEncoding.DecodeString(enc)
+	// Strict: unused trailing bits must be zero, so that no second spelling
+	// of a valid name decodes to the same bytes.
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(enc)
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", ErrBadName, err)
 	}
@@ -127,33 +129,45 @@ func (n *Names) aead() (cipher.AEAD, error) {
 // CreateDirIV writes a new random dir IV file into dir; extra is stored
 // authenticated alongside the IV (the root uses it for the strength byte).
 func (n *Names) CreateDirIV(dir string, extra []byte) error {
+	_, err := n.createDirIV(dir, extra)
+	return err
+}
+
+// createDirIV is CreateDirIV, returning the new IV. A file that could not be
+// written completely is removed again.
+func (n *Names) createDirIV(dir string, extra []byte) (iv [16]byte, err error) {
 	a, err := n.aead()
 	if err != nil {
-		return err
+		return iv, err
 	}
 	pt := make([]byte, 16, 16+len(extra))
 	if _, err := io.ReadFull(rand.Reader, pt); err != nil {
-		return err
+		return iv, err
 	}
 	pt = append(pt, extra...)
 	nonce := make([]byte, a.NonceSize())
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return err
+		return iv, err
 	}
 	data := a.Seal(nonce, nonce, pt, []byte(dirIVAAD))
-	f, err := os.OpenFile(filepath.Join(dir, n.DirIVName()), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	path := filepath.Join(dir, n.DirIVName())
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return err
+		return iv, err
 	}
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		return err
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
+	if cerr := f.Close(); err == nil {
+		err = cerr
 	}
-	return f.Close()
+	if err != nil {
+		os.Remove(path)
+		return iv, err
+	}
+	copy(iv[:], pt[:16])
+	return iv, nil
 }
 
 // ReadDirIV reads and authenticates the dir IV file of dir.

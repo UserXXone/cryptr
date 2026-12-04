@@ -1,9 +1,12 @@
 package livefs
 
 import (
+	"bytes"
+	"encoding/base64"
 	"errors"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -137,5 +140,66 @@ func TestDirIVCorruptAndMissing(t *testing.T) {
 	os.WriteFile(p, b[:10], 0o600)
 	if _, _, err := n.ReadDirIV(dir); !errors.Is(err, ErrWrongKey) {
 		t.Fatalf("short: %v", err)
+	}
+}
+
+// TestNamesDecryptRejectsAlias: changing only the unused low bits of the
+// last base64 character gives a different on-disk name for the same bytes.
+// It must be rejected, so that a plaintext name has exactly one on-disk name.
+func TestNamesDecryptRejectsAlias(t *testing.T) {
+	const b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	n := testNames(1)
+	iv := [16]byte{7}
+	for _, name := range []string{"a", "abc"} { // 17 and 19 raw bytes: unused bits
+		enc, err := n.Encrypt(iv, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		last := strings.IndexByte(b64, enc[len(enc)-1])
+		alias := enc[:len(enc)-1] + string(b64[last^1])
+		a, aerr := base64.RawURLEncoding.DecodeString(alias)
+		b, _ := base64.RawURLEncoding.DecodeString(enc)
+		if aerr != nil || !bytes.Equal(a, b) {
+			t.Fatalf("%q is not a lenient alias of %q", alias, enc)
+		}
+		if got, err := n.Decrypt(iv, alias); !errors.Is(err, ErrBadName) {
+			t.Fatalf("alias %q of %q decrypted to %q, %v; want ErrBadName", alias, enc, got, err)
+		}
+	}
+}
+
+// TestCreateDirIVWriteFailureLeavesNothing: a dir IV file that cannot be
+// written completely (here: a 10-byte file size limit, in a child process)
+// is removed again.
+func TestCreateDirIVWriteFailureLeavesNothing(t *testing.T) {
+	if dir := os.Getenv("CRYPTR_DIRIV_CHILD"); dir != "" {
+		var saved syscall.Rlimit
+		if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &saved); err != nil {
+			t.Fatal(err)
+		}
+		lim := saved
+		lim.Cur = 10
+		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &lim); err != nil {
+			t.Fatal(err)
+		}
+		err := testNames(1).CreateDirIV(dir, nil)
+		if serr := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &saved); serr != nil {
+			t.Fatal(serr)
+		}
+		if err == nil {
+			t.Fatal("CreateDirIV under a 10-byte file size limit succeeded")
+		}
+		t.Log("diriv child ok")
+		return
+	}
+	dir := t.TempDir()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestCreateDirIVWriteFailureLeavesNothing$", "-test.count=1", "-test.v")
+	cmd.Env = append(os.Environ(), "CRYPTR_DIRIV_CHILD="+dir)
+	out, err := cmd.CombinedOutput()
+	if err != nil || !bytes.Contains(out, []byte("diriv child ok")) {
+		t.Fatalf("child failed: %v\n%s", err, out)
+	}
+	if es, _ := os.ReadDir(dir); len(es) != 0 {
+		t.Fatalf("partial dir IV file left: %v", es)
 	}
 }

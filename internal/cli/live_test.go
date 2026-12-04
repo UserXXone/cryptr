@@ -5,8 +5,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -81,6 +83,33 @@ func TestInitCommand(t *testing.T) {
 	}
 }
 
+// mountMustFail runs "cryptr mount" with args, which must fail, and returns
+// its exit code and stderr. If it mounts mnt instead, the mount is removed
+// at once and the test fails (rather than hanging in the mount command).
+func mountMustFail(t *testing.T, mnt string, args ...string) (int, string) {
+	t.Helper()
+	stderr := &syncBuffer{}
+	ch := make(chan int, 1)
+	go func() {
+		ch <- Run(append([]string{"mount"}, args...), strings.NewReader(""), &bytes.Buffer{}, stderr)
+	}()
+	deadline := time.After(30 * time.Second)
+	for {
+		select {
+		case code := <-ch:
+			return code, stderr.String()
+		case <-deadline:
+			t.Fatalf("mount %v did not return: %s", args, stderr.String())
+		case <-time.After(20 * time.Millisecond):
+			if mounted(t, mnt) {
+				exec.Command("fusermount3", "-u", "-z", mnt).Run()
+				<-ch
+				t.Fatalf("mount %v succeeded unexpectedly: %s", args, stderr.String())
+			}
+		}
+	}
+}
+
 func TestMountWrongPasswordOrKey(t *testing.T) {
 	t.Setenv("CRYPTR_PASSWORD", "right")
 	dir := t.TempDir()
@@ -93,7 +122,7 @@ func TestMountWrongPasswordOrKey(t *testing.T) {
 	mnt := t.TempDir()
 
 	t.Setenv("CRYPTR_PASSWORD", "wrong")
-	code, _, e := run("mount", "-k", key, vol, mnt)
+	code, e := mountMustFail(t, mnt, "-k", key, vol, mnt)
 	if code != 1 || !strings.Contains(e, "wrong password") || mounted(t, mnt) {
 		t.Fatalf("wrong password: code %d err %q mounted %v", code, e, mounted(t, mnt))
 	}
@@ -101,12 +130,12 @@ func TestMountWrongPasswordOrKey(t *testing.T) {
 	t.Setenv("CRYPTR_PASSWORD", "right")
 	other := filepath.Join(dir, "other")
 	keygen(t, other)
-	code, _, e = run("mount", "-k", other, vol, mnt)
+	code, e = mountMustFail(t, mnt, "-k", other, vol, mnt)
 	if code != 1 || !strings.Contains(e, "wrong key or not a cryptr folder") || mounted(t, mnt) {
 		t.Fatalf("wrong key file: code %d err %q mounted %v", code, e, mounted(t, mnt))
 	}
 	// A folder that was never initialised.
-	code, _, e = run("mount", "-k", key, t.TempDir(), mnt)
+	code, e = mountMustFail(t, mnt, "-k", key, t.TempDir(), mnt)
 	if code != 1 || !strings.Contains(e, "wrong key or not a cryptr folder") || mounted(t, mnt) {
 		t.Fatalf("plain folder: code %d err %q", code, e)
 	}
@@ -174,6 +203,9 @@ func startMount(t *testing.T, key, vol, mnt string) (stderr *syncBuffer, exit <-
 	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 		select {
 		case code := <-ch:
+			if e := stderr.String(); strings.Contains(e, "ermission denied") || strings.Contains(e, "not permitted") {
+				t.Skipf("skipping: mounting FUSE is not permitted here: %s", e)
+			}
 			t.Fatalf("mount exited early: %d %s", code, stderr.String())
 		default:
 		}
@@ -215,8 +247,12 @@ func TestMountUmountCommands(t *testing.T) {
 
 	// Signals are delivered through the hook, not to the test process.
 	sigs := make(chan chan<- os.Signal, 1)
+	var caught []os.Signal
 	old := signalNotify
-	signalNotify = func(c chan<- os.Signal, _ ...os.Signal) { sigs <- c }
+	signalNotify = func(c chan<- os.Signal, s ...os.Signal) {
+		caught = s
+		sigs <- c
+	}
 	defer func() { signalNotify = old }()
 
 	// Unmounted with "cryptr umount".
@@ -225,9 +261,20 @@ func TestMountUmountCommands(t *testing.T) {
 		t.Fatalf("stderr %q lacks %q", stderr.String(), want)
 	}
 	<-sigs
+	for _, want := range []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP} {
+		if !slices.Contains(caught, want) {
+			t.Fatalf("mount does not catch %v (catches %v)", want, caught)
+		}
+	}
 	if err := os.WriteFile(filepath.Join(mnt, "hello.txt"), []byte("hello"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// A second mount of the same folder is refused while this one runs.
+	mnt2 := t.TempDir()
+	if code, e := mountMustFail(t, mnt2, "-k", key, vol, mnt2); code != 1 || !strings.Contains(e, "already mounted") {
+		t.Fatalf("second mount: code %d stderr %q", code, e)
+	}
+	<-sigs // the second mount registered its signals before failing
 	if code, _, e := run("umount", mnt); code != 0 {
 		t.Fatalf("umount: %d %s", code, e)
 	}
@@ -247,6 +294,14 @@ func TestMountUmountCommands(t *testing.T) {
 	c <- os.Interrupt
 	if code := waitExit(t, exit, stderr); code != 0 || mounted(t, mnt) {
 		t.Fatalf("mount exit %d after SIGINT, still mounted %v: %s", code, mounted(t, mnt), stderr.String())
+	}
+
+	// Unmounted by SIGHUP (the terminal went away).
+	stderr, exit = startMount(t, key, vol, mnt)
+	c = <-sigs
+	c <- syscall.SIGHUP
+	if code := waitExit(t, exit, stderr); code != 0 || mounted(t, mnt) {
+		t.Fatalf("mount exit %d after SIGHUP, still mounted %v: %s", code, mounted(t, mnt), stderr.String())
 	}
 
 	// umount of something that is not mounted fails.

@@ -61,11 +61,12 @@ func Init(cipherDir string, master *[32]byte, s custom.Strength) error {
 	return NewNames(master).CreateDirIV(cipherDir, []byte{byte(s)})
 }
 
-// Mount checks that master opens the cipher directory, then mounts its
-// decrypted view on mountpoint and starts serving it. Call Unmount on the
-// returned server to unmount; Wait returns once the file system is
-// unmounted, also when that happens from outside (fusermount -u).
-func Mount(cipherDir, mountpoint string, master *[32]byte, allowOther bool) (*fuse.Server, error) {
+// Mount checks that master opens the cipher directory and that it is not
+// mounted already, then mounts its decrypted view on mountpoint and starts
+// serving it. Call Unmount on the returned server to unmount; Wait returns
+// once the file system is unmounted, also when that happens from outside
+// (fusermount -u).
+func Mount(cipherDir, mountpoint string, master *[32]byte, allowOther bool) (*Server, error) {
 	v, err := openVolume(cipherDir, master)
 	if err != nil {
 		return nil, err
@@ -78,6 +79,20 @@ func Mount(cipherDir, mountpoint string, master *[32]byte, allowOther bool) (*fu
 	// way round) would make the file system call itself.
 	if within(mnt, v.cipherDir) || within(v.cipherDir, mnt) {
 		return nil, fmt.Errorf("mountpoint %s and encrypted folder %s must not contain each other", mountpoint, cipherDir)
+	}
+	// Two mounts of one folder would each cache their own view of it. An
+	// exclusive flock on the folder, held while mounted, refuses a second
+	// mount; it lives only in the kernel, so nothing is left on disk.
+	lock, err := os.Open(v.cipherDir)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		lock.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return nil, fmt.Errorf("%s is already mounted (by another cryptr mount)", cipherDir)
+		}
+		return nil, fmt.Errorf("lock %s: %w", cipherDir, err)
 	}
 	sec := attrTimeout
 	opts := &fs.Options{
@@ -105,7 +120,29 @@ func Mount(cipherDir, mountpoint string, master *[32]byte, allowOther bool) (*fu
 		// damaged file can then only be removed, not emptied in place.
 		opts.Options = append(opts.Options, "default_permissions")
 	}
-	return fs.Mount(mnt, &node{vol: v}, opts)
+	fsrv, err := fs.Mount(mnt, &node{vol: v}, opts)
+	if err != nil {
+		lock.Close()
+		return nil, err
+	}
+	srv := &Server{Server: fsrv, lock: lock}
+	go srv.Wait() // release the lock even if the caller never waits
+	return srv, nil
+}
+
+// Server is a mounted volume. Its Wait also releases the folder's mount
+// lock, so that the folder can be mounted again once Wait has returned.
+type Server struct {
+	*fuse.Server
+	lock *os.File
+	once sync.Once
+}
+
+// Wait returns once the volume is unmounted, also from outside (fusermount
+// -u), and releases the mount lock.
+func (s *Server) Wait() {
+	s.Server.Wait()
+	s.once.Do(func() { s.lock.Close() })
 }
 
 // realPath returns p as an absolute path with symlinks resolved.
@@ -691,6 +728,10 @@ func (n *node) createExisting(ctx context.Context, name, p string, flags uint32,
 	return child.EmbeddedInode(), h, 0, 0
 }
 
+// mkdirHook, if set, runs in Mkdir right after the cipher directory p was
+// created. Only tests set it.
+var mkdirHook func(v *volume, p string)
+
 func (n *node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
 	p, err := n.childPath(name)
 	if err != nil {
@@ -699,13 +740,17 @@ func (n *node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.En
 	if err := os.Mkdir(p, 0o700); err != nil {
 		return nil, errno(err)
 	}
+	if mkdirHook != nil {
+		mkdirHook(n.vol, p)
+	}
 	fail := func(err error) (*fs.Inode, syscall.Errno) {
 		os.Remove(filepath.Join(p, n.vol.names.DirIVName()))
 		syscall.Rmdir(p)
 		return nil, errno(err)
 	}
 	// The dir IV goes in before the final mode, which may forbid writing.
-	if err := n.vol.names.CreateDirIV(p, nil); err != nil {
+	iv, err := n.vol.names.createDirIV(p, nil)
+	if err != nil {
 		return fail(err)
 	}
 	if err := syscall.Chmod(p, mode&07777); err != nil {
@@ -718,6 +763,11 @@ func (n *node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.En
 	if err := syscall.Lstat(p, &st); err != nil {
 		return fail(err)
 	}
+	// Cache the new IV under the new inode number, replacing whatever an
+	// earlier directory with that number may have left.
+	n.vol.mu.Lock()
+	n.vol.ivs[n.vol.ino(&st)] = iv
+	n.vol.mu.Unlock()
 	setAttr(&out.Attr, &st)
 	out.SetAttrTimeout(attrTimeout)
 	return n.NewInode(ctx, &node{vol: n.vol}, n.vol.stableAttr(&st)), 0
@@ -739,11 +789,13 @@ func (n *node) Rmdir(ctx context.Context, name string) syscall.Errno {
 	if err != nil {
 		return errno(err)
 	}
+	// Forget the IV before the inode number can be reused by a new
+	// directory; with the IV file gone it cannot be cached again.
+	n.vol.forgetIV(n.vol.ino(&st))
 	if err := syscall.Rmdir(p); err != nil {
 		restore()
 		return fs.ToErrno(err)
 	}
-	n.vol.forgetIV(n.vol.ino(&st))
 	return 0
 }
 
@@ -798,11 +850,11 @@ func (n *node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 		if err != nil {
 			return errno(err)
 		}
+		n.vol.forgetIV(n.vol.ino(&dstSt)) // before the inode can be reused
 		if err := syscall.Rename(src, dst); err != nil {
 			restore()
 			return fs.ToErrno(err)
 		}
-		n.vol.forgetIV(n.vol.ino(&dstSt))
 		return 0
 	}
 	return fs.ToErrno(syscall.Rename(src, dst))

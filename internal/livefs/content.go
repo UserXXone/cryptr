@@ -118,7 +118,7 @@ func OpenContent(f *os.File, master *[32]byte, s custom.Strength) (*Content, err
 	if master == nil {
 		return nil, errors.New("livefs: nil master key")
 	}
-	if v, err := custom.ParseStrength(s.String()); err != nil || v != s {
+	if !s.Valid() {
 		return nil, fmt.Errorf("livefs: invalid strength %v", s)
 	}
 	c := &Content{f: f, master: *master}

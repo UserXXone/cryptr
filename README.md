@@ -130,8 +130,10 @@ Unmount it from another terminal:
 
     ./cryptr umount /mnt/vault
 
-A wrong key file or password is reported, and nothing is mounted. Do not
-change the encrypted folder itself while it is mounted.
+`mount` unmounts cleanly on Ctrl-C, SIGTERM or SIGHUP. A wrong key file or
+password is reported, and nothing is mounted. A folder can be mounted only
+once at a time: a second `mount` of it is refused while the first runs. Do
+not change the encrypted folder itself while it is mounted.
 
 ### MySQL and MariaDB
 

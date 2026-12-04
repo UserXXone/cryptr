@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanwen/go-fuse/v2/fuse"
 	"golang.org/x/sys/unix"
 
 	"github.com/UserXXone/cryptr/internal/custom"
@@ -68,7 +67,19 @@ func mountT(t *testing.T, cipherDir string, master *[32]byte) (mnt string, unmou
 	return mnt, unmount
 }
 
-func unmountServer(t *testing.T, srv *fuse.Server, mnt string) {
+// mountMustFail calls Mount and returns its error. A mount that succeeds
+// unexpectedly is removed again at once and fails the test.
+func mountMustFail(t *testing.T, cipherDir, mnt string, master *[32]byte) error {
+	t.Helper()
+	srv, err := Mount(cipherDir, mnt, master, false)
+	if err == nil {
+		unmountServer(t, srv, mnt)
+		t.Fatalf("Mount(%s, %s) succeeded unexpectedly", cipherDir, mnt)
+	}
+	return err
+}
+
+func unmountServer(t *testing.T, srv *Server, mnt string) {
 	t.Helper()
 	var err error
 	for range 40 {
@@ -218,11 +229,7 @@ func TestMountWrongKey(t *testing.T) {
 	mnt := t.TempDir()
 
 	other := testMaster(t)
-	srv, err := Mount(cipherDir, mnt, other, false)
-	if err == nil {
-		srv.Unmount()
-		t.Fatal("Mount with a wrong key succeeded")
-	}
+	err := mountMustFail(t, cipherDir, mnt, other)
 	if !errors.Is(err, ErrNotVolume) || !strings.Contains(err.Error(), "wrong key or not a cryptr folder") {
 		t.Fatalf("wrong key: %v", err)
 	}
@@ -231,7 +238,7 @@ func TestMountWrongKey(t *testing.T) {
 	}
 
 	// A directory that was never initialised.
-	if _, err := Mount(t.TempDir(), mnt, master, false); !errors.Is(err, ErrNotVolume) {
+	if err := mountMustFail(t, t.TempDir(), mnt, master); !errors.Is(err, ErrNotVolume) {
 		t.Fatalf("plain dir: %v", err)
 	}
 	// A corrupted root dir IV.
@@ -240,7 +247,7 @@ func TestMountWrongKey(t *testing.T) {
 	bad := append([]byte(nil), good...)
 	bad[len(bad)-1] ^= 1
 	writeFileT(t, ivPath, bad)
-	if _, err := Mount(cipherDir, mnt, master, false); !errors.Is(err, ErrNotVolume) {
+	if err := mountMustFail(t, cipherDir, mnt, master); !errors.Is(err, ErrNotVolume) {
 		t.Fatalf("corrupt dir IV: %v", err)
 	}
 	// Valid dir IVs with a bad strength byte.
@@ -249,7 +256,7 @@ func TestMountWrongKey(t *testing.T) {
 		if err := NewNames(master).CreateDirIV(d, extra); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := Mount(d, mnt, master, false); err == nil || !strings.Contains(err.Error(), "strength") {
+		if err := mountMustFail(t, d, mnt, master); !strings.Contains(err.Error(), "strength") {
 			t.Fatalf("strength byte %v: %v", extra, err)
 		}
 	}
@@ -257,12 +264,8 @@ func TestMountWrongKey(t *testing.T) {
 	writeFileT(t, ivPath, good)
 	inner := filepath.Join(cipherDir, "mnt")
 	os.Mkdir(inner, 0o700)
-	if _, err := Mount(cipherDir, inner, master, false); err == nil {
-		t.Fatal("Mount on a mountpoint inside the cipher dir succeeded")
-	}
-	if _, err := Mount(cipherDir, filepath.Dir(cipherDir), master, false); err == nil {
-		t.Fatal("Mount on a parent of the cipher dir succeeded")
-	}
+	mountMustFail(t, cipherDir, inner, master)
+	mountMustFail(t, cipherDir, filepath.Dir(cipherDir), master)
 	if isMounted(t, mnt) || isMounted(t, inner) || isMounted(t, filepath.Dir(cipherDir)) {
 		t.Fatal("something is mounted after failed mounts")
 	}
@@ -1033,4 +1036,55 @@ func TestMountFallocate(t *testing.T) {
 	}
 	wantErrno(t, "fallocate KEEP_SIZE", unix.Fallocate(int(f.Fd()), unix.FALLOC_FL_KEEP_SIZE, 0, 20000), syscall.ENOTSUP)
 	readFileT(t, p, append([]byte("abc"), make([]byte, 9997)...))
+}
+
+// TestMkdirReplacesStaleIV: a new directory's IV is cached under its inode
+// number at once, replacing a stale entry left by an earlier directory with
+// the same inode number (simulated here by a test hook). Names inside it are
+// then encrypted with its real IV and survive a remount.
+func TestMkdirReplacesStaleIV(t *testing.T) {
+	cipherDir, master := newVolume(t, custom.Fast)
+	mkdirHook = func(v *volume, p string) {
+		var st syscall.Stat_t
+		if err := syscall.Lstat(p, &st); err != nil {
+			return
+		}
+		v.mu.Lock()
+		v.ivs[v.ino(&st)] = [16]byte{0xde, 0xad, 0xbe, 0xef}
+		v.mu.Unlock()
+	}
+	defer func() { mkdirHook = nil }()
+	mnt, unmount := mountT(t, cipherDir, master)
+	if err := os.Mkdir(filepath.Join(mnt, "d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFileT(t, filepath.Join(mnt, "d", "f"), []byte("data"))
+	unmount()
+	mkdirHook = nil
+
+	mnt2, _ := mountT(t, cipherDir, master)
+	readFileT(t, filepath.Join(mnt2, "d", "f"), []byte("data"))
+}
+
+// TestDoubleMount: a cipher directory that is already mounted cannot be
+// mounted a second time; the lock leaves nothing on disk and goes away with
+// the first mount.
+func TestDoubleMount(t *testing.T) {
+	cipherDir, master := newVolume(t, custom.Fast)
+	before := listDir(t, cipherDir)
+	_, unmount := mountT(t, cipherDir, master)
+	mnt2 := t.TempDir()
+	err := mountMustFail(t, cipherDir, mnt2, master)
+	if !strings.Contains(err.Error(), "already mounted") {
+		t.Fatalf("second mount: %v", err)
+	}
+	if isMounted(t, mnt2) {
+		t.Fatal("second mountpoint is mounted")
+	}
+	unmount()
+	if got := listDir(t, cipherDir); strings.Join(got, ",") != strings.Join(before, ",") {
+		t.Fatalf("cipher dir changed: %v -> %v", before, got)
+	}
+	mnt3, _ := mountT(t, cipherDir, master)
+	writeFileT(t, filepath.Join(mnt3, "f"), []byte("x"))
 }

@@ -96,9 +96,10 @@ func runMount(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	// Catch Ctrl-C before mounting, so that it can never kill us mid-way.
+	// Catch Ctrl-C, SIGTERM and SIGHUP (terminal closed) before mounting, so
+	// that they can never kill us mid-way; each unmounts cleanly.
 	sigs := make(chan os.Signal, 1)
-	signalNotify(sigs, os.Interrupt, syscall.SIGTERM)
+	signalNotify(sigs, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(sigs)
 	srv, err := livefs.Mount(dir, mnt, master, *allowOther)
 	if err != nil {
