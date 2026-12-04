@@ -21,6 +21,7 @@ type OpenOptions struct {
 	OutDir string
 	Force  bool
 	Log    io.Writer       // may be nil
+	Quiet  bool            // leave the per-file lines out of Log
 	Ctx    context.Context // nil means context.Background()
 }
 
@@ -320,6 +321,8 @@ func openFile(master *[32]byte, alpha *[85]byte, in sealedInput, o OpenOptions) 
 	if err != nil {
 		return err
 	}
-	logf(o.Log, "opened %s -> %s", path, target)
+	if !o.Quiet {
+		logf(o.Log, "opened %s -> %s", path, target)
+	}
 	return nil
 }

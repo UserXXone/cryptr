@@ -22,9 +22,9 @@ Commands:
   keygen -o KEYFILE [--argon-memory KiB] [--argon-time N] [--argon-threads N]
         Create a new key file protected by a password.
   seal   -k KEYFILE -o OUTDIR [--strength fast|medium|ultra] [--min-length N]
-         [--paranoid] [--remove-original] PATH...
+         [--paranoid] [--remove-original] [--quiet] PATH...
         Encrypt files into text files in OUTDIR.
-  open   -k KEYFILE -o OUTDIR [--force] PATH...
+  open   -k KEYFILE -o OUTDIR [--force] [--quiet] PATH...
         Decrypt sealed files into OUTDIR.
   init   -k KEYFILE [--strength fast|medium|ultra] DIR
         Make DIR (created if missing, must be empty) an encrypted folder.
@@ -33,12 +33,18 @@ Commands:
         foreground until Ctrl-C or "cryptr umount".
   umount MOUNTPOINT
         Unmount a mounted encrypted folder.
+  version
+        Show the version.
   help  Show this help.
 
 Flags must come before the paths.
 The password is read from --password-file FILE, then the CRYPTR_PASSWORD
 environment variable, then an interactive prompt.
 `
+
+// Version is the cryptr version. Release builds set it with
+// -ldflags "-X github.com/UserXXone/cryptr/internal/cli.Version=1.2.3".
+var Version = "0.1.0-dev"
 
 // usageError marks errors that should print usage and exit with status 2.
 type usageError struct{ msg string }
@@ -58,6 +64,9 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "help", "-h", "--help":
 		fmt.Fprint(stdout, usageText)
+		return 0
+	case "version", "-v", "--version":
+		fmt.Fprintf(stdout, "cryptr %s\n", Version)
 		return 0
 	case "keygen":
 		err = runKeygen(args[1:], stdin, stdout, stderr)
@@ -208,6 +217,7 @@ func runSeal(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	minLen := fs.Int64("min-length", 2048, "minimum output length in characters")
 	paranoid := fs.Bool("paranoid", false, "add random extra padding to hide the size")
 	remove := fs.Bool("remove-original", false, "delete originals after the sealed copy is verified")
+	quiet := fs.Bool("quiet", false, "do not log a line per file (the lines name the originals)")
 	if err := parse(fs, args); err != nil {
 		return err
 	}
@@ -232,7 +242,7 @@ func runSeal(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	defer stop()
 	n, err := backup.SealPaths(master, fs.Args(), backup.SealOptions{
 		OutDir: *out, MinChars: *minLen, Paranoid: *paranoid,
-		RemoveOriginal: *remove, Strength: st, Log: stderr, Ctx: ctx,
+		RemoveOriginal: *remove, Strength: st, Log: stderr, Quiet: *quiet, Ctx: ctx,
 	})
 	if err != nil {
 		return interrupted(ctx, err, n, "sealed")
@@ -247,6 +257,7 @@ func runOpen(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	out := fs.String("o", "", "output directory (required)")
 	pwFile := fs.String("password-file", "", "read the password from this file")
 	force := fs.Bool("force", false, "overwrite existing files")
+	quiet := fs.Bool("quiet", false, "do not log a line per file")
 	if err := parse(fs, args); err != nil {
 		return err
 	}
@@ -262,7 +273,7 @@ func runOpen(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}
 	ctx, stop := interruptContext()
 	defer stop()
-	n, err := backup.OpenPaths(master, fs.Args(), backup.OpenOptions{OutDir: *out, Force: *force, Log: stderr, Ctx: ctx})
+	n, err := backup.OpenPaths(master, fs.Args(), backup.OpenOptions{OutDir: *out, Force: *force, Log: stderr, Quiet: *quiet, Ctx: ctx})
 	if err != nil {
 		return interrupted(ctx, err, n, "opened")
 	}

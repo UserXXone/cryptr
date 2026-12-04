@@ -31,6 +31,7 @@ type SealOptions struct {
 	RemoveOriginal bool
 	Strength       custom.Strength
 	Log            io.Writer       // may be nil
+	Quiet          bool            // leave the per-file lines out of Log
 	Ctx            context.Context // nil means context.Background()
 }
 
@@ -259,7 +260,9 @@ func sealFile(master *[32]byte, alpha *[85]byte, path, name string, o SealOption
 	if err != nil {
 		return err
 	}
-	logf(o.Log, "sealed %s -> %s", path, outName)
+	if !o.Quiet {
+		logf(o.Log, "sealed %s -> %s", path, outName)
+	}
 	sealedPath := filepath.Join(o.OutDir, outName)
 	if afterSealHook != nil {
 		afterSealHook(sealedPath, path)
@@ -283,7 +286,9 @@ func sealFile(master *[32]byte, alpha *[85]byte, path, name string, o SealOption
 		if err := os.Remove(path); err != nil {
 			return err
 		}
-		logf(o.Log, "removed original %s", path)
+		if !o.Quiet {
+			logf(o.Log, "removed original %s", path)
+		}
 	}
 	return nil
 }

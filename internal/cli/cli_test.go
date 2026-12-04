@@ -160,3 +160,51 @@ func TestNoPasswordSource(t *testing.T) {
 		t.Fatal("key file created without password")
 	}
 }
+
+func TestVersion(t *testing.T) {
+	for _, arg := range []string{"version", "--version", "-v"} {
+		code, out, _ := run(arg)
+		if code != 0 || out != "cryptr "+Version+"\n" {
+			t.Errorf("%s: exit %d, stdout %q", arg, code, out)
+		}
+	}
+	if Version != "0.1.0-dev" {
+		t.Errorf("default Version %q", Version)
+	}
+}
+
+// TestQuietHidesPerFileLines: --quiet keeps the mapping from plain paths to
+// sealed names out of the logs.
+func TestQuietHidesPerFileLines(t *testing.T) {
+	t.Setenv("CRYPTR_PASSWORD", "pw")
+	dir := t.TempDir()
+	key := filepath.Join(dir, "my.key")
+	keygen(t, key)
+	src := filepath.Join(dir, "secret-name.txt")
+	os.WriteFile(src, []byte("data"), 0o644)
+	sealed := filepath.Join(dir, "sealed")
+	code, stdout, stderr := run("seal", "-k", key, "-o", sealed, "--quiet", src)
+	if code != 0 {
+		t.Fatalf("seal exit %d: %s", code, stderr)
+	}
+	if strings.Contains(stderr, "secret-name") || !strings.Contains(stdout, "sealed 1 file(s)") {
+		t.Fatalf("quiet seal: stdout %q stderr %q", stdout, stderr)
+	}
+	entries, _ := os.ReadDir(sealed)
+	if len(entries) != 1 {
+		t.Fatalf("sealed entries: %d", len(entries))
+	}
+	opened := filepath.Join(dir, "opened")
+	code, stdout, stderr = run("open", "-k", key, "-o", opened, "--quiet", filepath.Join(sealed, entries[0].Name()))
+	if code != 0 {
+		t.Fatalf("open exit %d: %s", code, stderr)
+	}
+	if strings.Contains(stderr, "secret-name") || strings.Contains(stderr, entries[0].Name()) || !strings.Contains(stdout, "opened 1 file(s)") {
+		t.Fatalf("quiet open: stdout %q stderr %q", stdout, stderr)
+	}
+	// Without --quiet the per-file line is there.
+	code, _, stderr = run("seal", "-k", key, "-o", filepath.Join(dir, "sealed2"), src)
+	if code != 0 || !strings.Contains(stderr, "secret-name") {
+		t.Fatalf("normal seal: exit %d stderr %q", code, stderr)
+	}
+}

@@ -7,9 +7,22 @@ so it can be stored or sent wherever text is accepted.
 
 ## Build
 
-    go build ./cmd/cryptr
+With Go 1.24 or newer:
 
-This produces the `cryptr` binary in the current directory (Go 1.24 or newer).
+    CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" ./cmd/cryptr
+
+This produces a single static `cryptr` binary in the current directory.
+`CGO_ENABLED=0` leaves out the C library, so the same file runs on any Linux
+with the same CPU architecture (Debian, Ubuntu, RHEL, Alpine, ...) without
+installing anything: copy it to the server, use it, and delete it again if
+you like. `-trimpath` keeps the paths of the build machine out of the binary
+and `-s -w` drops debug symbols, which makes it smaller. For ARM servers add
+`GOARCH=arm64`. Live mode additionally needs FUSE 3 on the server (see below).
+
+`cryptr version` prints the version. Release builds set it with
+`-ldflags "-s -w -X github.com/UserXXone/cryptr/internal/cli.Version=1.0.0"`.
+Licenses of the libraries inside the binary are in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## WARNING: do not lose your key file or password
 
@@ -18,6 +31,16 @@ itself protected by your password. **If the key file or the password is lost,
 the data can never be recovered.** There is no backdoor and no reset. Keep a
 copy of the key file somewhere safe and off the server, and remember the
 password.
+
+## WARNING: do not keep the key file and the password together on the server
+
+The key file is protected only by the password. If the key file **and** the
+password (in a `--password-file`, a script, a service file or an environment
+setting) are on the same disk as the encrypted data, then anyone who gets that
+disk has everything needed to decrypt it: a stolen or discarded disk, a copied
+virtual machine image, a backup of the whole server, a powered-off server.
+Against those, the encryption then protects nothing. Keep at least the
+password off the server's disk; see [Unlocking at boot](#unlocking-at-boot).
 
 ## Usage
 
@@ -35,6 +58,11 @@ Open them again:
 
 Flags must come before the paths. `open` refuses to overwrite existing files
 unless `--force` is given.
+
+`seal` and `open` print one line per file to stderr that names the original
+path next to its random sealed name. Run from cron, these lines end up in log
+files and mails, which then give away the names the random file names hide.
+`--quiet` leaves them out; warnings and errors are still printed.
 
 ### Repeated backups
 
@@ -69,14 +97,19 @@ with an error.
 
 ### Strength
 
-`seal --strength` sets how many rounds the custom layer runs. Any strength
-opens with the same command.
+`seal --strength` sets how many rounds the custom layer runs. The round count
+is picked at random for each file within the range of its strength, so the
+speed varies from file to file. Any strength opens with the same command, at
+about the same speed as it was sealed.
 
-| Strength | Speed      | Time per GB | Use for                                   |
-|----------|------------|-------------|-------------------------------------------|
-| `fast`   | ~19 MB/s   | ~1 minute   | default, everything                       |
-| `medium` | ~5 MB/s    | ~3-4 minutes| larger safety margin                      |
-| `ultra`  | ~0.08 MB/s | ~2 hours    | only small, very sensitive files          |
+| Strength | Rounds  | Speed           | Time per GB, average | Time per GB, worst case | Use for                          |
+|----------|---------|-----------------|----------------------|-------------------------|----------------------------------|
+| `fast`   | 16-64   | 5.5-11.8 MB/s   | ~2-5 minutes         | ~5 minutes              | default, everything              |
+| `medium` | 64-256  | 1.2-1.8 MB/s    | ~9-14 minutes        | ~14 minutes             | larger safety margin             |
+| `ultra`  | 16-4096 | ~0.15 MB/s      | ~2 hours             | ~3.5 hours              | only small, very sensitive files |
+
+Measured on one core of a 4-core virtual machine; one file is sealed on one
+core at a time. The rounds of the custom layer take nearly all of the time.
 
 ### Output size and padding
 
@@ -120,8 +153,9 @@ write:
     ./cryptr init -k my.key --strength fast /srv/vault
 
 Mount it. `mount` runs in the foreground until Ctrl-C (or `cryptr umount`),
-so start it under a service manager such as systemd on a server, with the
-password in `--password-file` or `CRYPTR_PASSWORD`:
+so start it under a service manager such as systemd on a server (see
+[Unlocking at boot](#unlocking-at-boot) for where the password should come
+from):
 
     mkdir -p /mnt/vault
     ./cryptr mount -k my.key /srv/vault /mnt/vault
@@ -168,14 +202,17 @@ These steps have not been tested with a real MySQL or MariaDB server yet.
 
 5. Order: mount first, then start mysqld; stop mysqld before unmounting.
    With systemd, run the mount as its own service that counts as started
-   only once the folder is mounted, for example
-   `/etc/systemd/system/cryptr-vault.service`:
+   only once the folder is mounted. The example below takes the password
+   from a credential sealed to this machine's TPM (option 4 in
+   [Unlocking at boot](#unlocking-at-boot)), never from a plain file on
+   disk. `/etc/systemd/system/cryptr-vault.service`:
 
        [Unit]
        Description=cryptr encrypted folder /mnt/vault
 
        [Service]
-       ExecStart=/usr/local/bin/cryptr mount -k /etc/cryptr/my.key --password-file /etc/cryptr/password --allow-other /srv/vault /mnt/vault
+       LoadCredentialEncrypted=cryptr-password:/etc/cryptr/password.cred
+       ExecStart=/usr/local/bin/cryptr mount -k /etc/cryptr/my.key --password-file %d/cryptr-password --allow-other /srv/vault /mnt/vault
        ExecStartPost=/bin/sh -c 'until mountpoint -q /mnt/vault; do sleep 0.5; done'
 
        [Install]
@@ -190,6 +227,32 @@ These steps have not been tested with a real MySQL or MariaDB server yet.
    systemd then starts mysqld only after the mount is up, and on stop or
    shutdown stops mysqld first. Stopping the mount service sends SIGTERM,
    which unmounts.
+
+### Unlocking at boot
+
+A server that mounts the folder by itself at boot needs the password at boot.
+Where it comes from decides what the encryption still protects. Never keep it
+in a plain file, script or service file on the same disk as the key file
+(see the warning at the top). `CRYPTR_PASSWORD` is readable by root through
+`/proc`; prefer `--password-file` pointing at a file in memory (under `/run`)
+or at a systemd credential.
+
+| Option | How | Protects against | Does not protect against |
+|--------|-----|------------------|--------------------------|
+| 1. Unlock by hand | After each boot, run `cryptr mount` yourself and type the password (then start the database). | Stolen or copied disks, images and backups; a stolen powered-off server. | Nothing extra is stored, but someone must be there after every reboot. |
+| 2. Removable media | Keep the key file (and, if you like, a password file) on a USB stick that is plugged in for start-up and then removed and stored apart from the server. | The same as option 1, while the stick is not left in or next to the server. | Theft of the stick together with the server. |
+| 3. Secrets manager | Fetch the password at boot from a secrets manager (HashiCorp Vault, AWS Secrets Manager, GCP Secret Manager, ...) into `/run`, which lives in memory, and pass that file with `--password-file`. | Stolen or copied disks and backups. | An attacker who can also log in to the secrets manager as this server, for example with a full clone of a cloud VM that keeps its identity. |
+| 4. systemd-creds with TPM | Seal the password to this machine's TPM chip once; systemd unseals it for the service at start. | Disks removed from this machine, copied images and backups. | Theft of the whole machine: it boots and unlocks by itself. |
+
+To set up option 4 (systemd 250 or newer, a TPM 2.0 chip), run once as root:
+
+    systemd-ask-password "cryptr password:" | systemd-creds encrypt --with-key=tpm2 --name=cryptr-password - /etc/cryptr/password.cred
+
+and use `LoadCredentialEncrypted=` and `--password-file %d/cryptr-password` as
+in the systemd example above. The `.cred` file is useless on any other
+machine. With options 3 and 4 the key file itself can stay on the server, but
+choose a long password: whoever has the key file can try passwords against
+it, slowed down only by Argon2id.
 
 ### Speed
 
@@ -213,11 +276,19 @@ write re-encrypts each 4 KiB block it touches, so small writes cost more.
   The encryption protects the folder while it is not mounted: stolen disks,
   copies and backups of the encrypted folder.
 - Tampered, truncated or swapped blocks read as an I/O error (EIO). Not
-  detected: someone with write access to the encrypted folder can roll back a
-  single 4 KiB block to an older copy of that same block.
-- Writes are not crash-atomic. After a crash or power loss, a block that was
-  being written may be incomplete; it then reads as an I/O error, never as
-  wrong data. Keep backups. A damaged file can always be deleted (and, when
+  detected, by someone with write access to the encrypted folder:
+  - rolling back a single 4 KiB block to an older copy of that same block;
+  - rolling back a whole file to an older copy of it;
+  - swapping two files, or moving one to another name or directory, inside
+    the encrypted folder: a file's content is not bound to its path.
+
+  In these cases programs read older but genuine data of that file (or the
+  content of the other file), not an error.
+- Writes are not crash-atomic. After a crash or power loss during a write,
+  the block being written may be incomplete. When that block was the last
+  one of the file, the whole file can become unreadable (I/O error);
+  otherwise that block reads as an I/O error. Restore such a file from a
+  backup: keep backups. A damaged file can always be deleted (and, when
   mounted without `--allow-other`, also emptied with `truncate -s 0`).
 - Symbolic links, hard links, special files and extended attributes are not
   supported (the calls fail with "Operation not supported"). Names are at
@@ -237,8 +308,12 @@ write re-encrypts each 4 KiB block it touches, so small writes cost more.
   algorithm can be recovered by reverse engineering, and the design assumes
   that. The custom layer provides no authentication of its own; integrity
   comes from the two inner AEAD layers.
-- Tampered, truncated, reordered or wrongly keyed data is always reported as
-  an error, never decrypted to wrong bytes.
+- Sealed backup files that were tampered with, truncated, reordered or opened
+  with the wrong key are always reported as an error, never decrypted to wrong
+  bytes. Older sealed copies of a file are genuine, though: whoever can write
+  to your backups can put an older sealed version back. In live mode the
+  same holds for blocks, with the rollback and swap exceptions listed under
+  live mode [Limits](#limits).
 - The custom layer uses table lookups and is not constant-time. Its input is
   already AEAD ciphertext and its key is independent, so a timing leak can
   expose only the custom-layer key.
