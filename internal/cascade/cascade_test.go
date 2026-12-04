@@ -1,0 +1,215 @@
+package cascade
+
+import (
+	"bytes"
+	"crypto/rand"
+	"errors"
+	"testing"
+)
+
+func newKeys(t *testing.T) (*[32]byte, *[32]byte) {
+	t.Helper()
+	var m, f [32]byte
+	rand.Read(m[:])
+	rand.Read(f[:])
+	return &m, &f
+}
+
+func newCipher(t *testing.T) (*Cipher, *[32]byte, *[32]byte) {
+	t.Helper()
+	m, f := newKeys(t)
+	c, err := New(m, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c, m, f
+}
+
+func TestOverheadConstants(t *testing.T) {
+	c, _, _ := newCipher(t)
+	if got := len(c.SealChunk(0, false, 16, nil)); got != ChunkOverhead {
+		t.Fatalf("chunk overhead %d != %d", got, ChunkOverhead)
+	}
+	b, err := c.SealBlock(0, 8, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b) != BlockOverhead {
+		t.Fatalf("block overhead %d != %d", len(b), BlockOverhead)
+	}
+}
+
+func TestChunkRoundTrip(t *testing.T) {
+	c, _, _ := newCipher(t)
+	for _, n := range []int{0, 1, 4096, 65536} {
+		p := make([]byte, n)
+		rand.Read(p)
+		orig := append([]byte(nil), p...)
+		for _, final := range []bool{false, true} {
+			ct := c.SealChunk(7, final, 16, p)
+			if len(ct) != n+ChunkOverhead {
+				t.Fatalf("len %d", len(ct))
+			}
+			ctCopy := append([]byte(nil), ct...)
+			got, err := c.OpenChunk(7, final, ct)
+			if err != nil || !bytes.Equal(got, p) {
+				t.Fatalf("n=%d final=%v err=%v", n, final, err)
+			}
+			if !bytes.Equal(ct, ctCopy) || !bytes.Equal(p, orig) {
+				t.Fatal("input mutated")
+			}
+		}
+	}
+}
+
+func TestChunkDeterministic(t *testing.T) {
+	c, _, _ := newCipher(t)
+	p := []byte("hello")
+	if !bytes.Equal(c.SealChunk(1, false, 20, p), c.SealChunk(1, false, 20, p)) {
+		t.Fatal("chunk sealing not deterministic")
+	}
+}
+
+func TestBlockRoundTrip(t *testing.T) {
+	c, _, _ := newCipher(t)
+	for _, n := range []int{0, 1, 4096, 65536} {
+		p := make([]byte, n)
+		rand.Read(p)
+		ct, err := c.SealBlock(3, 12, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(ct) != n+BlockOverhead {
+			t.Fatalf("len %d", len(ct))
+		}
+		ctCopy := append([]byte(nil), ct...)
+		got, err := c.OpenBlock(3, ct)
+		if err != nil || !bytes.Equal(got, p) {
+			t.Fatalf("n=%d err=%v", n, err)
+		}
+		if !bytes.Equal(ct, ctCopy) {
+			t.Fatal("input mutated")
+		}
+	}
+}
+
+func TestChunkWrongIndex(t *testing.T) {
+	c, _, _ := newCipher(t)
+	ct := c.SealChunk(1, false, 16, []byte("data"))
+	if _, err := c.OpenChunk(2, false, ct); !errors.Is(err, ErrAuth) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestChunkWrongFinal(t *testing.T) {
+	c, _, _ := newCipher(t)
+	ct := c.SealChunk(1, false, 16, []byte("data"))
+	if _, err := c.OpenChunk(1, true, ct); !errors.Is(err, ErrAuth) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestChunkOtherFileID(t *testing.T) {
+	c, m, _ := newCipher(t)
+	ct := c.SealChunk(1, false, 16, []byte("data"))
+	var f2 [32]byte
+	rand.Read(f2[:])
+	c2, err := New(m, &f2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c2.OpenChunk(1, false, ct); !errors.Is(err, ErrAuth) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestWrongMasterKey(t *testing.T) {
+	c, _, f := newCipher(t)
+	ct := c.SealChunk(1, false, 16, []byte("data"))
+	var m2 [32]byte
+	rand.Read(m2[:])
+	c2, _ := New(&m2, f)
+	if _, err := c2.OpenChunk(1, false, ct); !errors.Is(err, ErrAuth) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestBlockWrongIndex(t *testing.T) {
+	c, _, _ := newCipher(t)
+	ct, _ := c.SealBlock(1, 8, []byte("data"))
+	if _, err := c.OpenBlock(2, ct); !errors.Is(err, ErrAuth) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestShortInput(t *testing.T) {
+	c, _, _ := newCipher(t)
+	for n := 0; n < ChunkOverhead; n++ {
+		if _, err := c.OpenChunk(0, false, make([]byte, n)); !errors.Is(err, ErrAuth) {
+			t.Fatalf("chunk n=%d got %v", n, err)
+		}
+	}
+	for n := 0; n < BlockOverhead; n++ {
+		if _, err := c.OpenBlock(0, make([]byte, n)); !errors.Is(err, ErrAuth) {
+			t.Fatalf("block n=%d got %v", n, err)
+		}
+	}
+}
+
+func TestEveryBitFlipFails(t *testing.T) {
+	c, _, _ := newCipher(t)
+	p := make([]byte, 64)
+	rand.Read(p)
+	chunk := c.SealChunk(5, true, 16, p)
+	block, _ := c.SealBlock(5, 16, p)
+	for i := range chunk {
+		for b := 0; b < 8; b++ {
+			chunk[i] ^= 1 << b
+			if _, err := c.OpenChunk(5, true, chunk); !errors.Is(err, ErrAuth) {
+				t.Fatalf("chunk byte %d bit %d: %v", i, b, err)
+			}
+			chunk[i] ^= 1 << b
+		}
+	}
+	for i := range block {
+		for b := 0; b < 8; b++ {
+			block[i] ^= 1 << b
+			if _, err := c.OpenBlock(5, block); !errors.Is(err, ErrAuth) {
+				t.Fatalf("block byte %d bit %d: %v", i, b, err)
+			}
+			block[i] ^= 1 << b
+		}
+	}
+}
+
+func TestBlockNonceRandom(t *testing.T) {
+	c, _, _ := newCipher(t)
+	p := []byte("same input")
+	a, _ := c.SealBlock(1, 8, p)
+	b, _ := c.SealBlock(1, 8, p)
+	if bytes.Equal(a, b) || bytes.Equal(a[:24], b[:24]) {
+		t.Fatal("nonce reused")
+	}
+	for _, ct := range [][]byte{a, b} {
+		if got, err := c.OpenBlock(1, ct); err != nil || !bytes.Equal(got, p) {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestInvalidRounds(t *testing.T) {
+	c, _, _ := newCipher(t)
+	for _, r := range []int{0, 7, 4097} {
+		if _, err := c.SealBlock(0, r, nil); err == nil {
+			t.Fatalf("SealBlock rounds=%d accepted", r)
+		}
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatalf("SealChunk rounds=%d did not panic", r)
+				}
+			}()
+			c.SealChunk(0, false, r, nil)
+		}()
+	}
+}
