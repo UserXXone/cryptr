@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -29,7 +30,8 @@ type SealOptions struct {
 	Paranoid       bool
 	RemoveOriginal bool
 	Strength       custom.Strength
-	Log            io.Writer // may be nil
+	Log            io.Writer       // may be nil
+	Ctx            context.Context // nil means context.Background()
 }
 
 func logf(w io.Writer, format string, a ...any) {
@@ -64,9 +66,13 @@ func SealPaths(master *[32]byte, paths []string, o SealOptions) (int, error) {
 	}
 	vk := keys.VolumeKey(master, alphabetInfo)
 	alpha := textenc.Alphabet(vk)
+	o.Ctx = ctxOr(o.Ctx)
 
 	count := 0
 	for _, p := range paths {
+		if err := o.Ctx.Err(); err != nil {
+			return count, err
+		}
 		info, err := os.Lstat(p)
 		if err != nil {
 			return count, fmt.Errorf("%s: %w", p, err)
@@ -94,10 +100,17 @@ func SealPaths(master *[32]byte, paths []string, o SealOptions) (int, error) {
 				if werr != nil {
 					return werr
 				}
+				if err := o.Ctx.Err(); err != nil {
+					return err
+				}
 				if d.IsDir() {
 					if fp == absOut {
 						return filepath.SkipDir
 					}
+					return nil
+				}
+				if isTempName(d.Name()) {
+					logf(o.Log, "skip %s: temporary file", fp)
 					return nil
 				}
 				if !d.Type().IsRegular() {
@@ -193,7 +206,10 @@ func sealFile(master *[32]byte, alpha *[85]byte, path, name string, o SealOption
 	h := sha256.New()
 	err = writeAtomic(o.OutDir, outName, func(w io.Writer) error {
 		enc := textenc.NewEncoder(w, alpha)
-		if err := stream.Seal(enc, master, meta, io.TeeReader(f, h), padTo, o.Strength); err != nil {
+		// Checked before every chunk: an interrupt stops the seal and the
+		// temp file is removed.
+		dst := ctxWriter{o.Ctx, enc}
+		if err := stream.Seal(dst, master, meta, io.TeeReader(f, h), padTo, o.Strength); err != nil {
 			return err
 		}
 		return enc.Close()
@@ -206,7 +222,7 @@ func sealFile(master *[32]byte, alpha *[85]byte, path, name string, o SealOption
 		var sum [32]byte
 		copy(sum[:], h.Sum(nil))
 		sealedPath := filepath.Join(o.OutDir, outName)
-		if err := verifySealed(sealedPath, master, sum, meta.Size); err != nil {
+		if err := verifySealed(o.Ctx, sealedPath, master, sum, meta.Size); err != nil {
 			return fmt.Errorf("verification failed, original kept: %w", err)
 		}
 		if err := os.Remove(path); err != nil {
@@ -219,7 +235,7 @@ func sealFile(master *[32]byte, alpha *[85]byte, path, name string, o SealOption
 
 // verifySealed re-opens a sealed file, decrypts it fully and compares the
 // SHA-256 and size of the content with the expected values.
-func verifySealed(sealedPath string, master *[32]byte, want [32]byte, size int64) error {
+func verifySealed(ctx context.Context, sealedPath string, master *[32]byte, want [32]byte, size int64) error {
 	f, err := os.Open(sealedPath)
 	if err != nil {
 		return err
@@ -227,7 +243,7 @@ func verifySealed(sealedPath string, master *[32]byte, want [32]byte, size int64
 	defer f.Close()
 	vk := keys.VolumeKey(master, alphabetInfo)
 	alpha := textenc.Alphabet(vk)
-	meta, content, err := stream.Open(textenc.NewDecoder(f, &alpha), master)
+	meta, content, err := stream.Open(textenc.NewDecoder(ctxReader{ctxOr(ctx), f}, &alpha), master)
 	if err != nil {
 		return err
 	}

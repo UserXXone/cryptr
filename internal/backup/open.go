@@ -1,6 +1,8 @@
 package backup
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -18,7 +20,8 @@ import (
 type OpenOptions struct {
 	OutDir string
 	Force  bool
-	Log    io.Writer // may be nil
+	Log    io.Writer       // may be nil
+	Ctx    context.Context // nil means context.Background()
 }
 
 // sealedInput is one sealed file found among the inputs of OpenPaths.
@@ -37,15 +40,19 @@ type sealedInput struct {
 func OpenPaths(master *[32]byte, paths []string, o OpenOptions) (int, error) {
 	vk := keys.VolumeKey(master, alphabetInfo)
 	alpha := textenc.Alphabet(vk)
+	o.Ctx = ctxOr(o.Ctx)
 	files, err := findSealed(paths, o)
 	if err != nil {
 		return 0, err
 	}
 	inputs := make([]sealedInput, len(files))
 	for i, p := range files {
-		meta, err := readHeader(master, &alpha, p)
+		if err := o.Ctx.Err(); err != nil {
+			return 0, err
+		}
+		meta, err := readHeader(o.Ctx, master, &alpha, p)
 		if err != nil {
-			return 0, fmt.Errorf("%s: %w", p, err)
+			return 0, pathError(p, err)
 		}
 		inputs[i] = sealedInput{path: p, meta: meta}
 	}
@@ -55,12 +62,61 @@ func OpenPaths(master *[32]byte, paths []string, o OpenOptions) (int, error) {
 	}
 	count := 0
 	for _, in := range winners {
+		if err := o.Ctx.Err(); err != nil {
+			return count, err
+		}
 		if err := openFile(master, &alpha, in, o); err != nil {
-			return count, fmt.Errorf("%s: %w", in.path, err)
+			return count, pathError(in.path, err)
 		}
 		count++
 	}
 	return count, nil
+}
+
+// decryptError marks a sealed file that could not be decoded or
+// authenticated. With the right key file this only happens to damaged files
+// and files that are not cryptr sealed files.
+type decryptError struct{ err error }
+
+func (e *decryptError) Error() string {
+	return "wrong key file, or the file is damaged or not a cryptr sealed file: " + e.err.Error()
+}
+
+func (e *decryptError) Unwrap() error { return e.err }
+
+// notDecryptable returns ctx's error if the user interrupted (the read
+// failed because of that), and err marked as a decryptError otherwise.
+func notDecryptable(ctx context.Context, err error) error {
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
+	}
+	return &decryptError{err}
+}
+
+// pathError puts the sealed file's path in front of err.
+func pathError(path string, err error) error {
+	var de *decryptError
+	if errors.As(err, &de) {
+		return fmt.Errorf("cannot decrypt %s: %w", path, err)
+	}
+	return fmt.Errorf("%s: %w", path, err)
+}
+
+// readError marks an error that came from reading the sealed file (as
+// opposed to writing the restored one).
+type readError struct{ err error }
+
+func (e *readError) Error() string { return e.err.Error() }
+func (e *readError) Unwrap() error { return e.err }
+
+type markedReader struct{ r io.Reader }
+
+func (m markedReader) Read(p []byte) (int, error) {
+	n, err := m.r.Read(p)
+	if err != nil && err != io.EOF {
+		err = &readError{err}
+	}
+	return n, err
 }
 
 // findSealed lists the sealed files in paths, walking directories, in order.
@@ -102,7 +158,8 @@ func findSealed(paths []string, o OpenOptions) ([]string, error) {
 					}
 					return nil
 				}
-				if strings.HasPrefix(d.Name(), ".cryptr-") {
+				if isTempName(d.Name()) {
+					logf(o.Log, "skip %s: temporary file", fp)
 					return nil
 				}
 				if !d.Type().IsRegular() {
@@ -128,15 +185,15 @@ func findSealed(paths []string, o OpenOptions) ([]string, error) {
 
 // readHeader authenticates and parses the header of the sealed file at
 // path, without decrypting its content, and checks the stored name.
-func readHeader(master *[32]byte, alpha *[85]byte, path string) (stream.Meta, error) {
+func readHeader(ctx context.Context, master *[32]byte, alpha *[85]byte, path string) (stream.Meta, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return stream.Meta{}, err
 	}
 	defer f.Close()
-	meta, _, err := stream.Open(textenc.NewDecoder(f, alpha), master)
+	meta, _, err := stream.Open(textenc.NewDecoder(ctxReader{ctx, f}, alpha), master)
 	if err != nil {
-		return stream.Meta{}, err
+		return stream.Meta{}, notDecryptable(ctx, err)
 	}
 	if err := safeName(meta.Name); err != nil {
 		return stream.Meta{}, err
@@ -214,9 +271,9 @@ func openFile(master *[32]byte, alpha *[85]byte, in sealedInput, o OpenOptions) 
 		return err
 	}
 	defer f.Close()
-	meta, content, err := stream.Open(textenc.NewDecoder(f, alpha), master)
+	meta, content, err := stream.Open(textenc.NewDecoder(ctxReader{o.Ctx, f}, alpha), master)
 	if err != nil {
-		return err
+		return notDecryptable(o.Ctx, err)
 	}
 	if meta.Name != in.meta.Name || !meta.ModTime.Equal(in.meta.ModTime) {
 		return fmt.Errorf("sealed file changed while opening")
@@ -237,7 +294,11 @@ func openFile(master *[32]byte, alpha *[85]byte, in sealedInput, o OpenOptions) 
 		return err
 	}
 	err = writeAtomic(dir, filepath.Base(target), func(w io.Writer) error {
-		n, err := io.Copy(w, content) // returns only after full authentication (EOF)
+		n, err := io.Copy(w, markedReader{content}) // returns only after full authentication (EOF)
+		var re *readError
+		if errors.As(err, &re) {
+			return notDecryptable(o.Ctx, re.err)
+		}
 		if err != nil {
 			return err
 		}

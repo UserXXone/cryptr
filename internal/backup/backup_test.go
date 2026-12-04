@@ -2,6 +2,7 @@ package backup
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"errors"
 	"io"
@@ -201,7 +202,7 @@ func TestVerifyMismatchKeepsOriginal(t *testing.T) {
 	}
 	sealedPath := filepath.Join(out, listDir(t, out)[0])
 	var sum [32]byte
-	if err := verifySealed(sealedPath, m, sum, 4); err == nil {
+	if err := verifySealed(context.Background(), sealedPath, m, sum, 4); err == nil {
 		t.Fatal("expected hash mismatch error")
 	}
 }

@@ -2,11 +2,14 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/UserXXone/cryptr/internal/backup"
 	"github.com/UserXXone/cryptr/internal/custom"
@@ -166,6 +169,23 @@ func runKeygen(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	return nil
 }
 
+// interruptContext returns a context that is cancelled by SIGINT, SIGTERM
+// or SIGHUP. It is set up after the password prompt, so that Ctrl-C at the
+// prompt still ends the program at once.
+func interruptContext() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+}
+
+// interrupted turns err into a plain "interrupted" error if ctx was
+// cancelled by a signal: the file being written was removed, and the n files
+// done before it are complete.
+func interrupted(ctx context.Context, err error, n int, done string) error {
+	if ctx.Err() == nil {
+		return err
+	}
+	return fmt.Errorf("interrupted; %d file(s) %s before that are complete, and no partial file was left", n, done)
+}
+
 // loadMaster reads the key file and unwraps the master key.
 func loadMaster(keyPath, pwFile string, stdin io.Reader, stderr io.Writer) (*[32]byte, error) {
 	kf, err := os.ReadFile(keyPath)
@@ -208,12 +228,14 @@ func runSeal(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	ctx, stop := interruptContext()
+	defer stop()
 	n, err := backup.SealPaths(master, fs.Args(), backup.SealOptions{
 		OutDir: *out, MinChars: *minLen, Paranoid: *paranoid,
-		RemoveOriginal: *remove, Strength: st, Log: stderr,
+		RemoveOriginal: *remove, Strength: st, Log: stderr, Ctx: ctx,
 	})
 	if err != nil {
-		return err
+		return interrupted(ctx, err, n, "sealed")
 	}
 	fmt.Fprintf(stdout, "sealed %d file(s)\n", n)
 	return nil
@@ -238,9 +260,11 @@ func runOpen(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	n, err := backup.OpenPaths(master, fs.Args(), backup.OpenOptions{OutDir: *out, Force: *force, Log: stderr})
+	ctx, stop := interruptContext()
+	defer stop()
+	n, err := backup.OpenPaths(master, fs.Args(), backup.OpenOptions{OutDir: *out, Force: *force, Log: stderr, Ctx: ctx})
 	if err != nil {
-		return err
+		return interrupted(ctx, err, n, "opened")
 	}
 	fmt.Fprintf(stdout, "opened %d file(s)\n", n)
 	return nil
