@@ -33,6 +33,9 @@ Commands:
         foreground until Ctrl-C or "cryptr umount".
   umount MOUNTPOINT
         Unmount a mounted encrypted folder.
+  repair -k KEYFILE [--dry-run] [--backup DIR2 | --no-backup] DIR
+        Check an unmounted encrypted folder and repair files a crash left
+        with a torn end; copies of changed files go to DIR.repair-TIME.
   version
         Show the version.
   help  Show this help.
@@ -80,6 +83,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = runMount(args[1:], stdin, stdout, stderr)
 	case "umount":
 		err = runUmount(args[1:], stderr)
+	case "repair":
+		err = runRepair(args[1:], stdin, stdout, stderr)
 	default:
 		err = usagef("unknown command %q", args[0])
 	}

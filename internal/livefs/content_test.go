@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/UserXXone/cryptr/internal/cascade"
@@ -452,14 +453,41 @@ func TestReadAtSemantics(t *testing.T) {
 
 func TestOpenContentErrors(t *testing.T) {
 	m := testMaster(t)
+	// Sizes no cipher file can have open as damaged files with nothing
+	// readable: one byte that fails to read, and only truncating to zero
+	// is allowed.
 	for _, size := range []int{1, 31, HeaderLen, 33, 32 + 58} {
 		f := newFile(t)
 		if _, err := f.Write(make([]byte, size)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := OpenContent(f, m, custom.Fast); err == nil {
-			t.Errorf("OpenContent on %d-byte file succeeded", size)
+		c, err := OpenContent(f, m, custom.Fast)
+		if err != nil {
+			t.Fatalf("OpenContent on %d-byte file: %v", size, err)
 		}
+		if d, err := c.Damaged(); !d || err != nil {
+			t.Errorf("%d bytes: Damaged = %v, %v", size, d, err)
+		}
+		if n, err := c.Size(); n != 1 || err != nil {
+			t.Errorf("%d bytes: Size = %d, %v; want 1", size, n, err)
+		}
+		if n, err := c.ReadAt(make([]byte, 10), 0); n != 0 || !errors.Is(err, cascade.ErrAuth) || !errors.Is(err, syscall.EIO) {
+			t.Errorf("%d bytes: ReadAt = %d, %v", size, n, err)
+		}
+		if _, err := c.WriteAt([]byte("x"), 0); !errors.Is(err, ErrDamaged) {
+			t.Errorf("%d bytes: WriteAt = %v, want ErrDamaged", size, err)
+		}
+		if err := c.Truncate(5); !errors.Is(err, ErrDamaged) {
+			t.Errorf("%d bytes: Truncate(5) = %v, want ErrDamaged", size, err)
+		}
+		if err := c.Truncate(0); err != nil {
+			t.Fatalf("%d bytes: Truncate(0): %v", size, err)
+		}
+		if d, _ := c.Damaged(); d {
+			t.Errorf("%d bytes: still damaged after Truncate(0)", size)
+		}
+		mustWrite(t, c, []byte("usable again"), 0)
+		checkContent(t, f, c, []byte("usable again"))
 	}
 	f := newFile(t)
 	if _, err := OpenContent(f, m, custom.Strength(200)); err == nil {
@@ -642,8 +670,11 @@ func TestBlockBoundaryTruncationDetected(t *testing.T) {
 			t.Fatal(err)
 		}
 		if blocks == 1 {
-			if _, err := c.Size(); err == nil {
-				t.Fatalf("size %d: header-only file accepted", size)
+			if d, _ := c.Damaged(); !d {
+				t.Fatalf("size %d: header-only file not damaged", size)
+			}
+			if _, err := c.ReadAt(make([]byte, 1), 0); !errors.Is(err, cascade.ErrAuth) {
+				t.Fatalf("size %d: header-only file read: %v", size, err)
 			}
 			continue
 		}

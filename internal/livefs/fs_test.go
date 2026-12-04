@@ -51,9 +51,33 @@ func newVolume(t *testing.T, s custom.Strength) (cipherDir string, master *[32]b
 // removed in t.Cleanup (also when the test fails); unmount removes it early.
 func mountT(t *testing.T, cipherDir string, master *[32]byte) (mnt string, unmount func()) {
 	t.Helper()
+	return mountTLog(t, cipherDir, master, nil)
+}
+
+// lockedBuffer is a bytes.Buffer safe for concurrent writers.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// mountTLog is mountT with the mount's warnings going to log.
+func mountTLog(t *testing.T, cipherDir string, master *[32]byte, log io.Writer) (mnt string, unmount func()) {
+	t.Helper()
 	requireFUSE(t)
 	mnt = t.TempDir()
-	srv, err := Mount(cipherDir, mnt, master, false)
+	srv, err := Mount(cipherDir, mnt, master, MountOptions{Log: log})
 	if err != nil {
 		if errors.Is(err, syscall.EPERM) || strings.Contains(err.Error(), "ermission denied") ||
 			strings.Contains(err.Error(), "not permitted") {
@@ -71,7 +95,7 @@ func mountT(t *testing.T, cipherDir string, master *[32]byte) (mnt string, unmou
 // unexpectedly is removed again at once and fails the test.
 func mountMustFail(t *testing.T, cipherDir, mnt string, master *[32]byte) error {
 	t.Helper()
-	srv, err := Mount(cipherDir, mnt, master, false)
+	srv, err := Mount(cipherDir, mnt, master, MountOptions{})
 	if err == nil {
 		unmountServer(t, srv, mnt)
 		t.Fatalf("Mount(%s, %s) succeeded unexpectedly", cipherDir, mnt)
@@ -750,8 +774,10 @@ con.close()
 func TestMountCorruptFiles(t *testing.T) {
 	cipherDir, master := newVolume(t, custom.Fast)
 	mnt, unmount := mountT(t, cipherDir, master)
+	orig := map[string][]byte{}
 	for _, name := range []string{"badsize", "badtail", "tampered"} {
-		writeFileT(t, filepath.Join(mnt, name), randBytes(t, 5000))
+		orig[name] = randBytes(t, 5000)
+		writeFileT(t, filepath.Join(mnt, name), orig[name])
 	}
 	writeFileT(t, filepath.Join(mnt, "fine"), []byte("fine"))
 	unmount()
@@ -781,15 +807,33 @@ func TestMountCorruptFiles(t *testing.T) {
 	// Junk the volume never wrote: skipped by readdir.
 	writeFileT(t, filepath.Join(cipherDir, "not-an-encrypted-name"), []byte("junk"))
 
-	mnt, _ = mountT(t, cipherDir, master)
+	var log lockedBuffer
+	mnt, _ = mountTLog(t, cipherDir, master, &log)
 	p := func(s string) string { return filepath.Join(mnt, s) }
 	if got := listDir(t, mnt); fmt.Sprint(got) != "[badsize badtail fine tampered]" {
 		t.Fatalf("root lists %v", got)
 	}
-	_, err = os.Stat(p("badsize"))
-	wantErrno(t, "stat with invalid size", err, syscall.EIO)
+	// A torn tail: the whole blocks before it read, it shows as one more
+	// byte, which fails to read, and changes are refused.
+	if st, err := os.Stat(p("badsize")); err != nil || st.Size() != 4097 {
+		t.Fatalf("stat with invalid size: %v, %v; want size 4097", st, err)
+	}
 	_, err = os.ReadFile(p("badsize"))
 	wantErrno(t, "read with invalid size", err, syscall.EIO)
+	bf, err := os.OpenFile(p("badsize"), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	part := make([]byte, 4096)
+	if _, err := bf.ReadAt(part, 0); err != nil || !bytes.Equal(part, orig["badsize"][:4096]) {
+		t.Fatalf("readable part of a torn file: %v", err)
+	}
+	_, err = bf.WriteAt([]byte("x"), 0)
+	wantErrno(t, "write to a torn file", err, syscall.EIO)
+	bf.Close()
+	if l := log.String(); strings.Count(l, "warning: /badsize is damaged") != 1 || !strings.Contains(l, "cryptr repair") {
+		t.Fatalf("mount log: %q, want one warning about /badsize", l)
+	}
 	_, err = os.ReadFile(p("badtail"))
 	wantErrno(t, "read with a cut last block", err, syscall.EIO)
 	_, err = os.ReadFile(p("tampered"))
@@ -904,7 +948,7 @@ func TestMountAllowOther(t *testing.T) {
 	cipherDir, master := newVolume(t, custom.Fast)
 	mnt := t.TempDir()
 	os.Chmod(filepath.Dir(mnt), 0o755) // let the other user reach the mountpoint
-	srv, err := Mount(cipherDir, mnt, master, true)
+	srv, err := Mount(cipherDir, mnt, master, MountOptions{AllowOther: true})
 	if err != nil {
 		t.Fatalf("Mount with allow_other: %v", err)
 	}

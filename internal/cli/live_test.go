@@ -309,3 +309,55 @@ func TestMountUmountCommands(t *testing.T) {
 		t.Fatalf("umount of a plain dir: code %d", code)
 	}
 }
+
+// TestRepairCommand: a file whose append was torn reads as damaged; repair
+// --dry-run reports it (exit 1), repair cuts it back and keeps a copy, and a
+// second run finds nothing.
+func TestRepairCommand(t *testing.T) {
+	t.Setenv("CRYPTR_PASSWORD", "pw")
+	dir := t.TempDir()
+	key := filepath.Join(dir, "k.key")
+	keygen(t, key)
+	vol := filepath.Join(dir, "vault")
+	if code, _, e := run("init", "-k", key, vol); code != 0 {
+		t.Fatalf("init: %s", e)
+	}
+	master := masterOf(t, key)
+	n := livefs.NewNames(master)
+	iv, _, err := n.ReadDirIV(vol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc, _ := n.Encrypt(iv, "db.sqlite")
+	cp := filepath.Join(vol, enc)
+	f, _ := os.OpenFile(cp, os.O_RDWR|os.O_CREATE, 0o600)
+	c, err := livefs.OpenContent(f, master, custom.Fast)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.WriteAt(bytes.Repeat([]byte("x"), 6000), 0); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	os.Truncate(cp, livefs.CipherSize(4096)+40)
+
+	code, out, e := run("repair", "-k", key, "--dry-run", vol)
+	if code != 1 || !strings.Contains(e, "/db.sqlite: torn tail") || !strings.Contains(out, "1 to repair") {
+		t.Fatalf("dry run: exit %d\n%s\n%s", code, out, e)
+	}
+	code, out, e = run("repair", "-k", key, vol)
+	if code != 0 || !strings.Contains(out, "1 repaired") || !strings.Contains(out, ".repair-") {
+		t.Fatalf("repair: exit %d\n%s\n%s", code, out, e)
+	}
+	backups, _ := filepath.Glob(vol + ".repair-*")
+	if len(backups) != 1 {
+		t.Fatalf("backup dirs: %v", backups)
+	}
+	if fi, err := os.Stat(cp); err != nil || fi.Size() != livefs.CipherSize(4096) {
+		t.Fatalf("repaired size: %v %v", fi, err)
+	}
+	code, out, _ = run("repair", "-k", key, vol)
+	if code != 0 || !strings.Contains(out, "checked 1 file(s): 0 repaired, 0 damaged") {
+		t.Fatalf("second run: exit %d %s", code, out)
+	}
+}

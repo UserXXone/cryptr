@@ -66,16 +66,26 @@ func Init(cipherDir string, master *[32]byte, s custom.Strength) error {
 	return NewNames(master).CreateDirIV(cipherDir, []byte{byte(s), FormatVersion})
 }
 
+// MountOptions configures Mount.
+type MountOptions struct {
+	// AllowOther lets other users use the mount (FUSE allow_other); the
+	// kernel then checks the usual owners and permissions.
+	AllowOther bool
+	// Log receives warnings, such as a damaged file being opened. May be nil.
+	Log io.Writer
+}
+
 // Mount checks that master opens the cipher directory and that it is not
 // mounted already, then mounts its decrypted view on mountpoint and starts
 // serving it. Call Unmount on the returned server to unmount; Wait returns
 // once the file system is unmounted, also when that happens from outside
 // (fusermount -u).
-func Mount(cipherDir, mountpoint string, master *[32]byte, allowOther bool) (*Server, error) {
+func Mount(cipherDir, mountpoint string, master *[32]byte, o MountOptions) (*Server, error) {
 	v, err := openVolume(cipherDir, master)
 	if err != nil {
 		return nil, err
 	}
+	v.log = o.Log
 	mnt, err := realPath(mountpoint)
 	if err != nil {
 		return nil, err
@@ -88,21 +98,17 @@ func Mount(cipherDir, mountpoint string, master *[32]byte, allowOther bool) (*Se
 	// Two mounts of one folder would each cache their own view of it. An
 	// exclusive flock on the folder, held while mounted, refuses a second
 	// mount; it lives only in the kernel, so nothing is left on disk.
-	lock, err := os.Open(v.cipherDir)
+	lock, err := lockFolder(v.cipherDir)
+	if errors.Is(err, errInUse) {
+		return nil, fmt.Errorf("%s is already mounted, or in use by another cryptr", cipherDir)
+	}
 	if err != nil {
 		return nil, err
-	}
-	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		lock.Close()
-		if errors.Is(err, unix.EWOULDBLOCK) {
-			return nil, fmt.Errorf("%s is already mounted (by another cryptr mount)", cipherDir)
-		}
-		return nil, fmt.Errorf("lock %s: %w", cipherDir, err)
 	}
 	sec := attrTimeout
 	opts := &fs.Options{
 		MountOptions: fuse.MountOptions{
-			AllowOther: allowOther,
+			AllowOther: o.AllowOther,
 			Name:       "cryptr",
 			FsName:     v.cipherDir,
 			// Bigger writes are cheaper: an append re-seals the previous
@@ -117,7 +123,7 @@ func Mount(cipherDir, mountpoint string, master *[32]byte, allowOther bool) (*Se
 		NullPermissions: true,
 		RootStableAttr:  &fs.StableAttr{Ino: v.rootIno},
 	}
-	if allowOther {
+	if o.AllowOther {
 		// Other users can reach the mount: the kernel must check the
 		// owners and modes it reports. (Without allow_other only the
 		// mounting user can, and the cipher files' own permissions apply.)
@@ -176,6 +182,19 @@ type volume struct {
 
 	mu  sync.Mutex
 	ivs map[uint64][16]byte // dir IVs by inode number of the cipher directory
+
+	log    io.Writer // warnings; may be nil
+	warned sync.Map  // plaintext paths already warned about
+}
+
+// warnDamaged logs, once per path and mount, that a damaged file was opened.
+func (v *volume) warnDamaged(path string) {
+	if v.log == nil {
+		return
+	}
+	if _, dup := v.warned.LoadOrStore(path, true); !dup {
+		fmt.Fprintf(v.log, "warning: %s is damaged (its last write was torn, for example by a crash): its readable part is shown, changes are refused until \"cryptr repair\" fixes it\n", path)
+	}
 }
 
 // openVolume checks cipherDir's root dir IV with master and reads the
@@ -356,15 +375,11 @@ func errno(err error) syscall.Errno {
 }
 
 // setAttr fills out from a cipher file's stat, reporting regular files at
-// their plaintext size. An invalid cipher size is EIO.
+// their plaintext size (see shownSize for damaged files).
 func setAttr(out *fuse.Attr, st *syscall.Stat_t) syscall.Errno {
 	out.FromStat(st)
 	if st.Mode&syscall.S_IFMT == syscall.S_IFREG {
-		ps, err := PlainSize(st.Size)
-		if err != nil {
-			return syscall.EIO
-		}
-		out.Size = uint64(ps)
+		out.Size = uint64(shownSize(st.Size))
 	}
 	return 0
 }

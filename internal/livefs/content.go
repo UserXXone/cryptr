@@ -16,6 +16,14 @@
 //
 // What the layout cannot detect: rolling a single block back to an older
 // ciphertext of the same block (same fileID, index and final flag).
+//
+// A cipher file whose size no valid file can have (a crash tore an append)
+// is damaged: Content shows its readable part, the whole blocks before the
+// torn bytes, with the last of them accepted under either final flag, plus
+// one more byte for the torn tail. Reading that byte fails (EIO, wrapping
+// cascade.ErrAuth), so a damaged file always ends in an error, never early;
+// reads of blocks that fail to open fail as in any file, and every change
+// but truncating to zero is refused until cryptr repair (Repair) fixes it.
 package livefs
 
 import (
@@ -26,6 +34,7 @@ import (
 	"math"
 	"os"
 	"sync"
+	"syscall"
 
 	"github.com/UserXXone/cryptr/internal/cascade"
 	"github.com/UserXXone/cryptr/internal/custom"
@@ -42,6 +51,10 @@ const (
 	// offset computed for it) fits in an int64.
 	maxPlainSize = (math.MaxInt64 - HeaderLen) / cipherBlockSize * blockSize
 )
+
+// ErrDamaged is returned for changes to a damaged cipher file (see
+// salvageSize); it wraps EIO.
+var ErrDamaged = fmt.Errorf("livefs: damaged cipher file (run cryptr repair): %w: %w", cascade.ErrAuth, syscall.EIO)
 
 // maxBatch is the most blocks read or written in one system call (1 MiB of
 // plaintext). The blocks of a batch are sealed or opened in parallel.
@@ -69,6 +82,30 @@ func PlainSize(cipherSize int64) (int64, error) {
 		ps += rem - cascade.BlockOverhead
 	}
 	return ps, nil
+}
+
+// salvageSize is the plaintext size Content shows for a cipher file of
+// cipherSize bytes, and whether the file is damaged (no valid cipher file has
+// that size). A damaged file shows its whole blocks before the torn bytes: a
+// file with an incomplete header shows as empty.
+func salvageSize(cipherSize int64) (size int64, damaged bool) {
+	if ps, err := PlainSize(cipherSize); err == nil {
+		return ps, false
+	}
+	if cipherSize <= HeaderLen {
+		return 0, true
+	}
+	return (cipherSize - HeaderLen) / cipherBlockSize * blockSize, true
+}
+
+// shownSize is the plaintext size a cipher file of cipherSize bytes shows:
+// for a damaged file one byte past its readable part (see Content).
+func shownSize(cipherSize int64) int64 {
+	if size, damaged := salvageSize(cipherSize); damaged {
+		return size + 1
+	}
+	ps, _ := PlainSize(cipherSize)
+	return ps
 }
 
 // CipherSize is the inverse of PlainSize: the size of the cipher file holding
@@ -106,6 +143,7 @@ type Content struct {
 	master               [32]byte
 	roundsMin, roundsMax int             // live rounds range per block write
 	ciph                 *cascade.Cipher // nil while the cipher file is empty
+	damaged              bool            // the size is invalid; see salvageSize
 
 	// writeHook, if set, replaces f.WriteAt for block writes. Only tests set
 	// it, to make a write fail part-way as a full disk or a file-size limit
@@ -147,20 +185,19 @@ func (c *Content) readFull(p []byte, off int64) error {
 }
 
 // state returns the current plaintext size, derived from the cipher file's
-// size, and keeps c.ciph in step with the header: dropped when the file is
-// empty, loaded from disk when the file has a header we have not read yet.
-// c.mu must be held.
+// size (for a damaged file, its readable part: see salvageSize), sets
+// c.damaged, and keeps c.ciph in step with the header: dropped when the file
+// has no complete header, loaded from disk when the file has a header we
+// have not read yet. c.mu must be held.
 func (c *Content) state() (int64, error) {
 	fi, err := c.f.Stat()
 	if err != nil {
 		return 0, fmt.Errorf("livefs: stat: %w", err)
 	}
 	cs := fi.Size()
-	ps, err := PlainSize(cs)
-	if err != nil {
-		return 0, err
-	}
-	if cs == 0 {
+	ps, damaged := salvageSize(cs)
+	c.damaged = damaged
+	if cs <= HeaderLen {
 		c.ciph = nil
 		return 0, nil
 	}
@@ -243,9 +280,14 @@ func (c *Content) readBlocks(first, n, size int64) ([][]byte, error) {
 }
 
 // openBlock decrypts ct, the cipher bytes of block idx of a file of
-// plaintext size size.
+// plaintext size size. In a damaged file the last readable block may have
+// been re-sealed as non-final before the crash, so it opens under either flag.
 func (c *Content) openBlock(idx, size int64, ct []byte) ([]byte, error) {
-	p, err := c.ciph.OpenBlock(uint64(idx), idx == lastBlock(size), ct)
+	final := idx == lastBlock(size)
+	p, err := c.ciph.OpenBlock(uint64(idx), final, ct)
+	if err != nil && final && c.damaged {
+		p, err = c.ciph.OpenBlock(uint64(idx), false, ct)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("livefs: block %d: %w", idx, err)
 	}
@@ -478,9 +520,30 @@ func (c *Content) ReadAt(p []byte, off int64) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	if c.damaged && off+int64(len(p)) > size {
+		// The read reaches the torn tail: give the readable part, then fail.
+		k := 0
+		if off < size {
+			var err error
+			if k, err = c.readRange(p[:size-off], off, size); err != nil {
+				return k, err
+			}
+		}
+		return k, ErrDamaged
+	}
 	if off >= size {
 		return 0, io.EOF
 	}
+	n, err := c.readRange(p, off, size)
+	if err == nil && n < len(p) {
+		err = io.EOF
+	}
+	return n, err
+}
+
+// readRange reads p at off < size from a file of plaintext size size, up to
+// the end of the file. c.mu must be held.
+func (c *Content) readRange(p []byte, off, size int64) (int, error) {
 	end := off + min(int64(len(p)), size-off)
 	n := 0
 	last := (end - 1) / blockSize
@@ -495,9 +558,6 @@ func (c *Content) ReadAt(p []byte, off int64) (int, error) {
 		if err != nil {
 			return n, err
 		}
-	}
-	if n < len(p) {
-		return n, io.EOF
 	}
 	return n, nil
 }
@@ -520,6 +580,9 @@ func (c *Content) WriteAt(p []byte, off int64) (int, error) {
 	size, err := c.state()
 	if err != nil {
 		return 0, err
+	}
+	if c.damaged {
+		return 0, ErrDamaged
 	}
 	hdr, err := c.newHeader()
 	if err != nil {
@@ -544,13 +607,15 @@ func (c *Content) Truncate(n int64) error {
 		return err
 	}
 	switch {
-	case n == size:
-		return nil
 	case n == 0:
 		if err := c.f.Truncate(0); err != nil {
 			return fmt.Errorf("livefs: truncate: %w", err)
 		}
-		c.ciph = nil
+		c.ciph, c.damaged = nil, false
+		return nil
+	case c.damaged:
+		return ErrDamaged
+	case n == size:
 		return nil
 	case n > size:
 		hdr, err := c.newHeader()
@@ -576,9 +641,25 @@ func (c *Content) Truncate(n int64) error {
 	return nil
 }
 
-// Size returns the current plaintext size, derived from the cipher file.
+// Damaged reports whether the cipher file has a size no valid file can have
+// (see salvageSize). Only truncating to zero, or Repair, fixes it.
+func (c *Content) Damaged() (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, err := c.state(); err != nil {
+		return false, err
+	}
+	return c.damaged, nil
+}
+
+// Size returns the current plaintext size, derived from the cipher file; a
+// damaged file shows one byte past its readable part.
 func (c *Content) Size() (int64, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.state()
+	size, err := c.state()
+	if c.damaged {
+		size++
+	}
+	return size, err
 }

@@ -101,7 +101,7 @@ func runMount(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	sigs := make(chan os.Signal, 1)
 	signalNotify(sigs, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(sigs)
-	srv, err := livefs.Mount(dir, mnt, master, *allowOther)
+	srv, err := livefs.Mount(dir, mnt, master, livefs.MountOptions{AllowOther: *allowOther, Log: stderr})
 	if err != nil {
 		return err
 	}

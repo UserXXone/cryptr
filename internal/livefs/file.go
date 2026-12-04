@@ -16,11 +16,6 @@ import (
 	"github.com/hanwen/go-fuse/v2/fuse"
 )
 
-// errDamaged is returned for reads and writes of a cipher file whose size no
-// valid cipher file can have (for example after a crash mid-write). Such a
-// file can still be truncated to zero or removed.
-var errDamaged = fmt.Errorf("livefs: damaged cipher file: %w", syscall.EIO)
-
 // loadLocked makes sure n.file holds the cipher file, opened read-write when
 // write is set, and n.content its Content (nil if the file is damaged). path
 // is the cipher path, or "" to compute it. A file already open read-only is
@@ -76,7 +71,7 @@ func (n *node) truncateLocked(size int64) error {
 		return n.content.Truncate(size)
 	}
 	if size != 0 {
-		return errDamaged
+		return ErrDamaged
 	}
 	if err := n.file.Truncate(0); err != nil {
 		return err
@@ -103,11 +98,17 @@ func (n *node) openLocked(path string, flags uint32) (*handle, error) {
 			return nil, err
 		}
 	}
-	// A damaged file opens only for writing, so that the kernel's truncate
-	// after open(O_TRUNC) can repair it; reading it fails at once.
+	// A file whose header cannot be read opens only for writing, so that the
+	// kernel's truncate after open(O_TRUNC) can repair it; reading it fails
+	// at once. A damaged file (torn tail) opens normally, with a warning.
 	if n.content == nil && !write {
 		n.releaseLocked()
-		return nil, errDamaged
+		return nil, ErrDamaged
+	}
+	if n.content != nil {
+		if d, _ := n.content.Damaged(); d {
+			n.vol.warnDamaged("/" + n.Path(nil))
+		}
 	}
 	n.opens++
 	return &handle{n: n, append: flags&syscall.O_APPEND != 0}, nil
@@ -146,7 +147,7 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.content == nil {
-		return nil, errno(errDamaged)
+		return nil, errno(ErrDamaged)
 	}
 	k, err := n.content.ReadAt(dest, off)
 	if err != nil && err != io.EOF {
@@ -166,7 +167,7 @@ func (h *handle) Write(ctx context.Context, data []byte, off int64) (uint32, sys
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.content == nil {
-		return 0, errno(errDamaged)
+		return 0, errno(ErrDamaged)
 	}
 	if h.append {
 		// The kernel's idea of the end may be stale; the cipher file's is not.
@@ -196,7 +197,7 @@ func (h *handle) Allocate(ctx context.Context, off, size uint64, mode uint32) sy
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.content == nil {
-		return errno(errDamaged)
+		return errno(ErrDamaged)
 	}
 	cur, err := n.content.Size()
 	if err != nil {
