@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-// Golden vectors: they freeze format v1 of chunks (backup) and blocks
+// Golden vectors: they freeze format v2 of chunks (backup) and blocks
 // (live), including the custom layer. If one of these tests fails, existing
 // data no longer opens: do not change the expected values; add a new format
 // version instead.
@@ -41,13 +41,13 @@ func unhex(t *testing.T, s string) []byte {
 // is pinned (index 3, 16 custom rounds, both final values).
 func TestGoldenSealChunk(t *testing.T) {
 	c := goldenCipher(t)
-	p := []byte("Cryptr golden chunk v1")
+	p := []byte("Cryptr golden chunk v2")
 	for _, tc := range []struct {
 		final bool
 		want  string
 	}{
-		{false, "6f5f8769888be96745d9be23489cbd48676a0ec97b327bd798879bc1094fd6427970bd570d2e8bdcacc5042c96aaf2eb0e51f9b5c15055c3"},
-		{true, "e960de2ef17f90a6f097a5e3febabd6339bbd1bde6c47bae29c7701ba64d1c532436cd075c15c8869a100ba73c9581c7f62774d947611477"},
+		{false, "f3d7006aabdb7f6342d7b4cc125bbdfc1bc18828eac97b8d31fdb62002bc36065d33046a4d0af71bfc629863451dd6043aaab0beb1c5aa5c"},
+		{true, "8696a0938a9d4afae9c2d7f26293bd6a74928410e6c17b326927fd43a877ae12ffd17038bdc17fe15634796b57e9ea163a2326d9e20612e0"},
 	} {
 		got := c.SealChunk(3, tc.final, 16, p)
 		if hex.EncodeToString(got) != tc.want {
@@ -73,8 +73,8 @@ func TestGoldenOpenBlock(t *testing.T) {
 		ct    string
 		want  string
 	}{
-		{5, false, "8e9b34c8ea387b4b859b3a13056cb94df5a52f99052f4df99840f765d1de27aaa07563ef420194dc0b5d723abe43f0fe843ed70ebba9d2f7d4a2ec2d79e6b64a0fa7cde28eb93bdb2b18a29ec8de306d51cec03ef03ca987ae64d2", "Cryptr golden block v1, not final"},
-		{6, true, "8e9859ae4306e2c36c4292192c46252f4048d5fadfc1272ea59523c227caa22d5e0509c658b91ff10bfa5fe1bd98887ed4ebc842936619088529171df62b3b1b7b24db6c2afd8f25d4ea392104d24c05007825db5632c0", "Cryptr golden block v1, final"},
+		{5, false, "e871df00b704d90b3ffb7181e51976f5cea33612d5430aae8dafca5851a57cc3431116e4fc01d563c4e7c6917324811d02b444f68500206a54d99e21c4a4bcdac871240e47b573a369c0afdcc8099e6c3e1fb6860fc8e839db62b7", "Cryptr golden block v2, not final"},
+		{6, true, "3cc4bb3b3f51dc65478409f0e7b99f92cdfb7fc9eea12d701398fdb85e69352d00d180f38d120ca0755bd085aec71979abce0b70a7662fedba7f0fff3dffc5c89f3aafb11fb9fd5d0b9b43a43d1ef205b19817599c6fb9", "Cryptr golden block v2, final"},
 	} {
 		got, err := c.OpenBlock(tc.idx, tc.final, unhex(t, tc.ct))
 		if err != nil || string(got) != tc.want {

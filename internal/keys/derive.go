@@ -11,6 +11,9 @@ const (
 	infoAES    = "cryptr/v1/aes"
 	infoChaCha = "cryptr/v1/chacha"
 	infoCustom = "cryptr/v1/custom"
+	// InfoXAES derives the AES key of live blocks (XAES-256-GCM), kept apart
+	// from the AES-GCM key of backup chunks.
+	InfoXAES = "cryptr/v2/xaes"
 )
 
 // hkdfKey derives 32 bytes with HKDF-SHA-256.
@@ -30,6 +33,11 @@ func FileKeys(master *[32]byte, fileID *[32]byte) (aes, chacha, custom [32]byte)
 	chacha = hkdfKey(master[:], fileID[:], infoChaCha)
 	custom = hkdfKey(master[:], fileID[:], infoCustom)
 	return
+}
+
+// FileKey derives one more per-file key for the given info string.
+func FileKey(master *[32]byte, fileID *[32]byte, info string) [32]byte {
+	return hkdfKey(master[:], fileID[:], info)
 }
 
 // VolumeKey derives a per-volume key (no salt) for the given info string.

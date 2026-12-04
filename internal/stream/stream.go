@@ -25,7 +25,7 @@ type Meta struct {
 }
 
 const (
-	version  = 1
+	version  = 2 // format v2: custom layer v2
 	rawChunk = ChunkSize + cascade.ChunkOverhead
 )
 

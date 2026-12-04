@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-// Golden vectors: they freeze format v1 of the sealed text. If one of these
+// Golden vectors: they freeze the sealed text (unchanged since v1). If one of these
 // tests fails, existing sealed files no longer open: do not change the
 // expected values; add a new format version instead.
 

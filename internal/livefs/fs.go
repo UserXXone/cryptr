@@ -33,9 +33,14 @@ var ErrNotVolume = errors.New("wrong key or not a cryptr folder")
 // attrTimeout is how long the kernel may cache attributes and entries.
 const attrTimeout = time.Second
 
+// FormatVersion is the on-disk format of encrypted folders this version
+// writes and reads. It is stored in the root dir IV.
+const FormatVersion = 2
+
 // Init prepares cipherDir as an empty encrypted folder: it creates the
 // directory (0700) if it is missing, refuses a non-empty one, and writes the
-// root dir IV, whose authenticated payload carries s as one extra byte.
+// root dir IV, whose authenticated payload carries two extra bytes: the
+// strength s and FormatVersion.
 func Init(cipherDir string, master *[32]byte, s custom.Strength) error {
 	if master == nil {
 		return errors.New("livefs: nil master key")
@@ -58,7 +63,7 @@ func Init(cipherDir string, master *[32]byte, s custom.Strength) error {
 	case err != nil && err != io.EOF:
 		return err
 	}
-	return NewNames(master).CreateDirIV(cipherDir, []byte{byte(s)})
+	return NewNames(master).CreateDirIV(cipherDir, []byte{byte(s), FormatVersion})
 }
 
 // Mount checks that master opens the cipher directory and that it is not
@@ -200,7 +205,12 @@ func openVolume(cipherDir string, master *[32]byte) (*volume, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", cipherDir, err)
 	}
-	if len(extra) != 1 || !custom.Strength(extra[0]).Valid() {
+	switch {
+	case len(extra) == 1: // format v1 stored only the strength
+		return nil, fmt.Errorf("%s was created by an older cryptr (format v1), which this version cannot open", cipherDir)
+	case len(extra) != 2 || extra[1] != FormatVersion:
+		return nil, fmt.Errorf("%s: unsupported folder format (created by a newer cryptr?)", cipherDir)
+	case !custom.Strength(extra[0]).Valid():
 		return nil, fmt.Errorf("%s: invalid strength in the root directory IV", cipherDir)
 	}
 	v := &volume{

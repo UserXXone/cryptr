@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-// Golden vectors: they freeze format v1 (key file layout, Argon2id use,
+// Golden vectors: they freeze the key file and key derivation (unchanged since v1; format v2 adds the XAES key) (key file layout, Argon2id use,
 // HKDF salts and info strings). If one of these tests fails, existing key
 // files or data no longer open: do not change the expected values; add a new
 // format version instead. The values were also checked against an
@@ -67,6 +67,14 @@ func TestGoldenFileKeys(t *testing.T) {
 		if hex.EncodeToString(tc.got[:]) != tc.want {
 			t.Errorf("%s key = %x, want %s", tc.name, tc.got, tc.want)
 		}
+	}
+}
+
+func TestGoldenXAESKey(t *testing.T) {
+	master, fileID := seq(0), seq(0xA0)
+	got := FileKey(&master, &fileID, InfoXAES)
+	if want := "f0b248549f841f909c25ea619786c4136f0a2f969fe27e184ffd37962349f57e"; hex.EncodeToString(got[:]) != want {
+		t.Errorf("xaes key = %x, want %s", got, want)
 	}
 }
 

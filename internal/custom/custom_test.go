@@ -50,7 +50,7 @@ func mustPanic(t *testing.T, name string, f func()) {
 func TestRoundTrip(t *testing.T) {
 	key := testKey(1)
 	sealer, opener := New(key), New(key) // separate instances: New must be deterministic
-	for _, n := range []int{0, 1, 2, 3, 100, 4096, 65568} {
+	for _, n := range []int{0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 100, 4096, 65568, 65571} {
 		for _, rounds := range []int{8, 64, 4096} {
 			t.Run(fmt.Sprintf("len=%d/rounds=%d", n, rounds), func(t *testing.T) {
 				in := testData(n)
@@ -81,20 +81,49 @@ func TestRoundTrip(t *testing.T) {
 	}
 }
 
-// TestKnownAnswer pins the output format: data sealed today must open after
-// any refactor. The vector was cross-checked against an independent
-// three-pass reference implementation of the algorithm.
+// TestKnownAnswer pins the output format (v2): data sealed today must open
+// after any refactor. The vectors were cross-checked against an independent
+// reference implementation (Python, per-byte loops over the design notes):
+// whole words only, and lengths with a tail of 1..7 bytes.
 func TestKnownAnswer(t *testing.T) {
-	const want = "59af75b351e2bc2156cc5133de202ba6104721cac62db59f72e2e98e79559a5987c5"
 	c := New(testKey(0x42))
-	in := []byte("Cryptr custom layer known answer")
-	if got := hex.EncodeToString(c.Seal(0x0102030405060708, 8, in)); got != want {
-		t.Fatalf("Seal = %s\nwant   %s", got, want)
+	check := func(idx uint64, rounds int, in []byte, want string) {
+		t.Helper()
+		if got := hex.EncodeToString(c.Seal(idx, rounds, in)); got != want {
+			t.Fatalf("Seal(%d bytes) = %s\nwant   %s", len(in), got, want)
+		}
+		sealed, _ := hex.DecodeString(want)
+		got, r, err := c.Open(idx, sealed)
+		if err != nil || r != rounds || !bytes.Equal(got, in) {
+			t.Fatalf("Open(%d bytes) = %x, %d, %v", len(in), got, r, err)
+		}
 	}
-	sealed, _ := hex.DecodeString(want)
-	got, rounds, err := c.Open(0x0102030405060708, sealed)
-	if err != nil || rounds != 8 || !bytes.Equal(got, in) {
-		t.Fatalf("Open = %q, %d, %v", got, rounds, err)
+	check(0x0102030405060708, 8, []byte("Cryptr custom layer known answer"),
+		"72af7f781bbe28c6a6a89443c6f806e81495609ea32db33b02b585fc3b0cbefba72a")
+	for _, v := range []struct {
+		n    int
+		want string
+	}{
+		{1, "b61a19"},
+		{5, "bfc0b6196b9fd6"},
+		{8, "4f91b6fb73c919122887"},
+		{13, "4299f54d959f1307b6023c19c424b4"},
+		{37, "112b80fd7664ca9d085cb00f6e6b5aa2a8e646ad6f16b6caa898c8ecf48a26e019f706ecbe29df"},
+	} {
+		in := make([]byte, v.n)
+		for i := range in {
+			in[i] = byte(i*7 + 3)
+		}
+		check(99, 9, in, v.want)
+	}
+}
+
+// TestInverse checks the modular inverse of the multipliers.
+func TestInverse(t *testing.T) {
+	for _, m := range []uint64{1, 3, 0xFFFFFFFFFFFFFFFF, 0x9E3779B97F4A7C15, 12345678901234567} {
+		if m*inverse(m) != 1 {
+			t.Errorf("inverse(%#x) wrong", m)
+		}
 	}
 }
 

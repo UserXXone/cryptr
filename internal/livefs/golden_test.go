@@ -10,7 +10,7 @@ import (
 	"github.com/UserXXone/cryptr/internal/custom"
 )
 
-// Golden vectors: they freeze format v1 of the encrypted folder (cipher
+// Golden vectors: they freeze format v2 of the encrypted folder (cipher
 // files, dir IV files, encrypted names). If one of these tests fails,
 // existing folders no longer open: do not change the expected values; add a
 // new format version instead. The dir IV file and the names were also
@@ -24,10 +24,10 @@ func goldenMaster() *[32]byte {
 	return &m
 }
 
-// TestGoldenCipherFile: testdata/golden-v1.cipher (fileID, a full non-final
+// TestGoldenCipherFile: testdata/golden-v2.cipher (fileID, a full non-final
 // block and a final 100-byte block) must read back.
 func TestGoldenCipherFile(t *testing.T) {
-	f, err := os.Open(filepath.Join("testdata", "golden-v1.cipher"))
+	f, err := os.Open(filepath.Join("testdata", "golden-v2.cipher"))
 	if err != nil {
 		t.Fatal(err)
 	}

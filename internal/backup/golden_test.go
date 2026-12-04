@@ -8,8 +8,8 @@ import (
 	"time"
 )
 
-// TestGoldenSealedFile freezes format v1 of sealed files end to end (text
-// alphabet, stream layout, chunks, custom layer): testdata/golden-v1.sealed,
+// TestGoldenSealedFile freezes format v2 of sealed files end to end (text
+// alphabet, stream layout, chunks, custom layer): testdata/golden-v2.sealed,
 // sealed once under the fixed master key 00 01 .. 1f, must keep opening to
 // the same file, name, mode and time. If this test fails, existing backups
 // no longer open: do not replace the file; add a new format version instead.
@@ -19,7 +19,7 @@ func TestGoldenSealedFile(t *testing.T) {
 		m[i] = byte(i)
 	}
 	out := filepath.Join(t.TempDir(), "out")
-	n, err := OpenPaths(&m, []string{filepath.Join("testdata", "golden-v1.sealed")}, OpenOptions{OutDir: out})
+	n, err := OpenPaths(&m, []string{filepath.Join("testdata", "golden-v2.sealed")}, OpenOptions{OutDir: out})
 	if err != nil || n != 1 {
 		t.Fatalf("open: n=%d err=%v", n, err)
 	}

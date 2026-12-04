@@ -57,7 +57,7 @@ func TestInitCommand(t *testing.T) {
 	}
 	n := livefs.NewNames(masterOf(t, key))
 	_, extra, err := n.ReadDirIV(vol)
-	if err != nil || !bytes.Equal(extra, []byte{byte(custom.Medium)}) {
+	if err != nil || !bytes.Equal(extra, []byte{byte(custom.Medium), livefs.FormatVersion}) {
 		t.Fatalf("root dir IV: extra %v err %v", extra, err)
 	}
 	// Default strength is fast.
@@ -65,7 +65,7 @@ func TestInitCommand(t *testing.T) {
 	if code, _, e := run("init", "-k", key, vol2); code != 0 {
 		t.Fatalf("init default strength: %d %s", code, e)
 	}
-	if _, extra, _ := n.ReadDirIV(vol2); !bytes.Equal(extra, []byte{byte(custom.Fast)}) {
+	if _, extra, _ := n.ReadDirIV(vol2); !bytes.Equal(extra, []byte{byte(custom.Fast), livefs.FormatVersion}) {
 		t.Fatalf("default strength byte %v", extra)
 	}
 	// Refuses a non-empty directory (including an initialised one).

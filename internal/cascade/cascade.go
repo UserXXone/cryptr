@@ -1,8 +1,9 @@
 // Package cascade glues Cryptr's three encryption layers around one unit of
 // data (a backup chunk or a live block).
 //
-// Layer order: plaintext -> AES-256-GCM -> XChaCha20-Poly1305 -> custom
-// (outermost). Opening peels them in the reverse order.
+// Layer order: plaintext -> AES-256 (GCM or XAES-256-GCM) ->
+// XChaCha20-Poly1305 -> custom (outermost). Opening peels them in the
+// reverse order.
 //
 // Two nonce modes exist:
 //   - Chunk (backup mode): nonces are deterministic, derived from the chunk
@@ -10,8 +11,11 @@
 //     once per key. Output: custom(xchacha(gcm(p))).
 //   - Block (live mode): a random 24-byte nonce N is drawn per write and
 //     stored in front, outside the custom layer. Output:
-//     N[24] || custom(xchacha(gcm(p))). The final flag marks the last block
-//     of a file, so cutting a file at a block boundary is detected.
+//     N[24] || custom(xchacha(xaes(p))). XAES-256-GCM takes the whole 192-bit
+//     nonce, so random nonces stay safe however often a busy file (a
+//     database) is rewritten; plain AES-GCM with 96-bit random nonces would
+//     have to stop after about 2^32 writes per file. The final flag marks the
+//     last block of a file, so cutting a file at a block boundary is detected.
 //
 // AAD: chunk fileID[32] || idx[8 BE] || final[1] (41 bytes); block
 // fileID[32] || idx[8 BE] || final[1] || 'B' (42 bytes, the trailing 'B'
@@ -52,7 +56,8 @@ var ErrAuth = errors.New("cascade: authentication failed")
 // Cipher seals and opens chunks and blocks for a single file.
 type Cipher struct {
 	fileID [32]byte
-	gcm    cipher.AEAD
+	gcm    cipher.AEAD // chunks
+	xa     *xaes       // blocks
 	xcc    cipher.AEAD
 	cus    *custom.Cipher
 }
@@ -68,11 +73,16 @@ func New(master *[32]byte, fileID *[32]byte) (*Cipher, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cascade: gcm: %w", err)
 	}
+	kxa := keys.FileKey(master, fileID, keys.InfoXAES)
+	xa, err := newXAES(kxa[:])
+	if err != nil {
+		return nil, fmt.Errorf("cascade: xaes: %w", err)
+	}
 	x, err := chacha20poly1305.NewX(kc[:])
 	if err != nil {
 		return nil, fmt.Errorf("cascade: xchacha: %w", err)
 	}
-	return &Cipher{fileID: *fileID, gcm: g, xcc: x, cus: custom.New(kx)}, nil
+	return &Cipher{fileID: *fileID, gcm: g, xa: xa, xcc: x, cus: custom.New(kx)}, nil
 }
 
 // chunkAAD is fileID || idx[8 BE] || final[1] (41 bytes).
@@ -147,7 +157,10 @@ func (c *Cipher) SealBlock(idx uint64, final bool, rounds int, p []byte) ([]byte
 		return nil, fmt.Errorf("cascade: random nonce: %w", err)
 	}
 	aad := c.blockAAD(idx, final)
-	in := c.gcm.Seal(nil, n[:c.gcm.NonceSize()], p, aad)
+	in, err := c.xa.seal(nil, n[:], p, aad)
+	if err != nil {
+		return nil, fmt.Errorf("cascade: xaes: %w", err)
+	}
 	mid := c.xcc.Seal(nil, n[:], in, aad)
 	body := c.cus.Seal(idx, rounds, mid)
 	out := make([]byte, 0, nonceSize+len(body))
@@ -171,7 +184,7 @@ func (c *Cipher) OpenBlock(idx uint64, final bool, ct []byte) ([]byte, error) {
 	if err != nil {
 		return nil, ErrAuth
 	}
-	p, err := c.gcm.Open(nil, n[:c.gcm.NonceSize()], in, aad)
+	p, err := c.xa.open(nil, n, in, aad)
 	if err != nil {
 		return nil, ErrAuth
 	}

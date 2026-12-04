@@ -195,7 +195,7 @@ func TestInit(t *testing.T) {
 		t.Fatalf("created dir: %v %v", st, err)
 	}
 	n := NewNames(master)
-	if _, extra, err := n.ReadDirIV(dir); err != nil || !bytes.Equal(extra, []byte{byte(custom.Ultra)}) {
+	if _, extra, err := n.ReadDirIV(dir); err != nil || !bytes.Equal(extra, []byte{byte(custom.Ultra), FormatVersion}) {
 		t.Fatalf("root dir IV: extra %v err %v", extra, err)
 	}
 	if got := listDir(t, dir); len(got) != 1 || got[0] != n.DirIVName() {
@@ -250,14 +250,22 @@ func TestMountWrongKey(t *testing.T) {
 	if err := mountMustFail(t, cipherDir, mnt, master); !errors.Is(err, ErrNotVolume) {
 		t.Fatalf("corrupt dir IV: %v", err)
 	}
-	// Valid dir IVs with a bad strength byte.
-	for _, extra := range [][]byte{nil, {9}, {0, 0}} {
+	// Valid dir IVs with a bad strength or format byte.
+	for _, tc := range []struct {
+		extra []byte
+		want  string
+	}{
+		{nil, "unsupported folder format"},
+		{[]byte{0, 0}, "unsupported folder format"},
+		{[]byte{9}, "format v1"},
+		{[]byte{9, FormatVersion}, "strength"},
+	} {
 		d := t.TempDir()
-		if err := NewNames(master).CreateDirIV(d, extra); err != nil {
+		if err := NewNames(master).CreateDirIV(d, tc.extra); err != nil {
 			t.Fatal(err)
 		}
-		if err := mountMustFail(t, d, mnt, master); !strings.Contains(err.Error(), "strength") {
-			t.Fatalf("strength byte %v: %v", extra, err)
+		if err := mountMustFail(t, d, mnt, master); !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("root extra %v: %v, want %q", tc.extra, err, tc.want)
 		}
 	}
 	// Mountpoint inside the cipher dir, or the cipher dir inside the mountpoint.
@@ -1087,4 +1095,24 @@ func TestDoubleMount(t *testing.T) {
 	}
 	mnt3, _ := mountT(t, cipherDir, master)
 	writeFileT(t, filepath.Join(mnt3, "f"), []byte("x"))
+}
+
+// TestOpenVolumeRejectsV1: a folder whose root dir IV carries only the
+// strength byte was made by format v1 and is refused with a clear message.
+func TestOpenVolumeRejectsV1(t *testing.T) {
+	dir := t.TempDir()
+	m := testMaster(t)
+	if err := NewNames(m).CreateDirIV(dir, []byte{byte(custom.Fast)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openVolume(dir, m); err == nil || !strings.Contains(err.Error(), "format v1") {
+		t.Fatalf("openVolume(v1 folder) = %v, want a format v1 error", err)
+	}
+	dir2 := t.TempDir()
+	if err := NewNames(m).CreateDirIV(dir2, []byte{byte(custom.Fast), FormatVersion + 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openVolume(dir2, m); err == nil || !strings.Contains(err.Error(), "unsupported folder format") {
+		t.Fatalf("openVolume(future folder) = %v", err)
+	}
 }

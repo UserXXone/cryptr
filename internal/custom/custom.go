@@ -3,9 +3,14 @@
 // XChaCha20-Poly1305 layers beneath it.
 //
 // Seal whitens the input with a keyed ChaCha20 keystream, applies a chosen
-// number of rounds (keyed substitution followed by a forward and a backward
-// chained mixing pass), and hides the round count as two masked bytes inserted
-// at keyed positions. The output is two bytes longer than the input.
+// number of rounds, and hides the round count as two masked bytes inserted at
+// keyed positions. The output is two bytes longer than the input.
+//
+// A round works on the input as little-endian 64-bit words (the last len%8
+// bytes, the tail, byte by byte): a keyed byte substitution and a keyed odd
+// multiplication on every word, a forward pass that chains every word into
+// the next, and a backward pass that chains every word into the one before.
+// The chains run 8 bytes per step, which is what makes the layer fast.
 //
 // The layer gives no authentication; integrity comes from the AEAD layers
 // underneath. It uses table lookups and is not constant-time: its input is
@@ -19,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"math/bits"
 
 	"golang.org/x/crypto/chacha20"
 )
@@ -109,10 +115,13 @@ var (
 
 // Nonce tags keep the three ChaCha20 keystreams under one key apart.
 const (
-	tagTables byte = 0x00 // all-zero nonce: S and T, once per key
+	tagTables byte = 0x02 // all-zero nonce: S, T and the multipliers, once per key
 	tagWhiten byte = 0xFE // per call: whitening of the whole input
 	tagParams byte = 0xFF // per call: mask, insertion seeds, round keys
 )
+
+// Rotation amounts of the forward and backward chains.
+const rotF, rotB = 23, 41
 
 // Cipher is the custom layer under one key. It only reads its fields after
 // New, so it is safe for concurrent use.
@@ -120,7 +129,10 @@ type Cipher struct {
 	key  [32]byte
 	s    [256]byte // keyed substitution
 	sInv [256]byte // inverse of s
-	t    [256]byte // second keyed permutation, used by the forward pass
+	t    [256]byte // second keyed permutation, chains the tail bytes
+	// Odd keyed multipliers of the forward and backward passes, and their
+	// inverses modulo 2^64.
+	mF, mFInv, mB, mBInv uint64
 }
 
 // New derives the cipher's tables from key.
@@ -132,7 +144,22 @@ func New(key [32]byte) *Cipher {
 	for i, v := range c.s {
 		c.sInv[v] = byte(i)
 	}
+	var m [16]byte
+	ks.XORKeyStream(m[:], m[:])
+	c.mF = binary.LittleEndian.Uint64(m[0:]) | 1
+	c.mB = binary.LittleEndian.Uint64(m[8:]) | 1
+	c.mFInv, c.mBInv = inverse(c.mF), inverse(c.mB)
 	return c
+}
+
+// inverse returns the inverse of the odd number m modulo 2^64 (Newton's
+// iteration; each step doubles the number of correct low bits).
+func inverse(m uint64) uint64 {
+	x := m // correct to 3 bits for odd m
+	for range 5 {
+		x *= 2 - m*x
+	}
+	return x
 }
 
 // Seal transforms in under chunk/block index idx with the given number of
@@ -148,9 +175,8 @@ func (c *Cipher) Seal(idx uint64, rounds int, in []byte) []byte {
 	c.stream(tagWhiten, idx).XORKeyStream(body, in) // whitens and copies in
 
 	ks, mask, p1, p2 := c.params(idx)
-	rk := roundKeys(ks, rounds)
-	for r := 0; r < len(rk); r += 3 {
-		c.round(body, rk[r], rk[r+1], rk[r+2])
+	for _, k := range roundKeys(ks, rounds) {
+		c.round(body, k)
 	}
 
 	v := uint16(rounds) ^ mask
@@ -179,66 +205,126 @@ func (c *Cipher) Open(idx uint64, in []byte) ([]byte, int, error) {
 	}
 
 	rk := roundKeys(ks, rounds)
-	for r := len(rk) - 3; r >= 0; r -= 3 {
-		c.invRound(body, rk[r], rk[r+1], rk[r+2])
+	for r := len(rk) - 1; r >= 0; r-- {
+		c.invRound(body, rk[r])
 	}
 	c.stream(tagWhiten, idx).XORKeyStream(body, body)
 	return body, rounds, nil
 }
 
-// round applies one round to b in place, with round keys ka, kb, kc:
+// roundKey holds one round's keys.
+type roundKey struct{ a, b, c uint64 }
+
+// round applies one round to b in place. With w[0..m-1] the little-endian
+// words of b and t[0..] its tail bytes (m = len(b)/8):
 //
-//	substitute: b[i] = S[b[i] ^ ka]           for every i
-//	forward:    b[i] += T[b[i-1]] ^ kb         for i = 1..n-1 (b[i-1] already updated)
-//	backward:   b[i] ^= S[b[i+1]] + kc         for i = n-2..0 (b[i+1] already updated)
+//	forward:  w[i] = sub(w[i] ^ a) * mF + (rotl(w[i-1], 23) ^ b)   i = 0..m-1, w[-1] = c
+//	          t[j] = S[t[j] ^ a0] + (T[t[j-1]] ^ b0)               t[-1] = top byte of w[m-1] (or of c)
+//	backward: t[j] ^= S[t[j+1]] + c0                               j = last-1..0
+//	          w[i] = w[i] * mB ^ (rotl(w[i+1], 41) + c)            i = m-1..0, w[m] = tail word (or b)
 //
-// The forward pass carries a change in any byte to every later byte, the
-// backward pass to every earlier one.
-//
-// Both mixing passes are serial chains through a table lookup, which is what
-// bounds the speed. To keep the chains short, the substitution is done inside
-// the forward pass (its lookup is off the chain), kb and kc are folded into
-// per-round copies of T and S, and the chained value is kept in a local.
-func (c *Cipher) round(b []byte, ka, kb, kc byte) {
-	if len(b) == 0 {
-		return
+// sub substitutes every byte through S; a0, b0, c0 are the low bytes of a, b,
+// c; the tail word is the tail bytes as a little-endian number. Each chain
+// step reads the neighbour's new value, so the forward pass carries a change
+// in any byte to every later byte and the backward pass to every earlier one.
+// Only a rotation, an XOR and an addition sit on each chain.
+func (c *Cipher) round(b []byte, k roundKey) {
+	s, t := &c.s, &c.t
+	m := len(b) / 8
+	words, tail := b[:m*8], b[m*8:]
+
+	prev := k.c
+	for i := 0; i < len(words); i += 8 {
+		x := sub(s, binary.LittleEndian.Uint64(words[i:])^k.a) * c.mF
+		x += bits.RotateLeft64(prev, rotF) ^ k.b
+		binary.LittleEndian.PutUint64(words[i:], x)
+		prev = x
 	}
-	s := &c.s
-	var tkb, skc [256]byte // T[x] ^ kb and S[x] + kc
-	for x := range 256 {
-		tkb[x] = c.t[x] ^ kb
-		skc[x] = s[x] + kc
+	pb := byte(prev >> 56)
+	a0, b0, c0 := byte(k.a), byte(k.b), byte(k.c)
+	for j := range tail {
+		pb = s[tail[j]^a0] + (t[pb] ^ b0)
+		tail[j] = pb
 	}
-	prev := s[b[0]^ka]
-	b[0] = prev
-	for i := 1; i < len(b); i++ {
-		prev = s[b[i]^ka] + tkb[prev] // substitute b[i], then the forward step
-		b[i] = prev
+
+	for j := len(tail) - 2; j >= 0; j-- {
+		tail[j] ^= s[tail[j+1]] + c0
 	}
-	next := b[len(b)-1]
-	for i := len(b) - 2; i >= 0; i-- {
-		next = b[i] ^ skc[next]
-		b[i] = next
+	next := k.b
+	if len(tail) > 0 {
+		next = tailWord(tail)
+	}
+	for i := len(words) - 8; i >= 0; i -= 8 {
+		x := binary.LittleEndian.Uint64(words[i:])*c.mB ^ (bits.RotateLeft64(next, rotB) + k.c)
+		binary.LittleEndian.PutUint64(words[i:], x)
+		next = x
 	}
 }
 
-// invRound undoes round: the steps run in reverse order, and each mixing pass
-// walks the opposite way so the neighbour it reads still holds the value the
+// invRound undoes round: the passes run in reverse order, each walking the
+// opposite way, so the neighbour a step reads still holds the value the
 // forward step read.
-func (c *Cipher) invRound(b []byte, ka, kb, kc byte) {
+func (c *Cipher) invRound(b []byte, k roundKey) {
 	s, sInv, t := &c.s, &c.sInv, &c.t
-	if len(b) >= 2 {
-		head, tail := b[:len(b)-1], b[1:] // tail[i] is b[i+1]
-		for i := range head {
-			head[i] ^= s[tail[i]] + kc
-		}
-		for i := len(b) - 1; i > 0; i-- {
-			b[i] -= t[b[i-1]] ^ kb
-		}
+	m := len(b) / 8
+	words, tail := b[:m*8], b[m*8:]
+	a0, b0, c0 := byte(k.a), byte(k.b), byte(k.c)
+
+	last := k.b // what the backward pass chained into the last word
+	if len(tail) > 0 {
+		last = tailWord(tail)
 	}
-	for i, v := range b {
-		b[i] = sInv[v] ^ ka
+	for i := 0; i < len(words); i += 8 {
+		next := last
+		if i+8 < len(words) {
+			next = binary.LittleEndian.Uint64(words[i+8:])
+		}
+		x := binary.LittleEndian.Uint64(words[i:]) ^ (bits.RotateLeft64(next, rotB) + k.c)
+		binary.LittleEndian.PutUint64(words[i:], x*c.mBInv)
 	}
+	for j := 0; j+1 < len(tail); j++ {
+		tail[j] ^= s[tail[j+1]] + c0
+	}
+
+	for j := len(tail) - 1; j >= 0; j-- {
+		var pb byte
+		switch {
+		case j > 0:
+			pb = tail[j-1]
+		case m > 0:
+			pb = byte(binary.LittleEndian.Uint64(words[len(words)-8:]) >> 56)
+		default:
+			pb = byte(k.c >> 56)
+		}
+		tail[j] = sInv[tail[j]-(t[pb]^b0)] ^ a0
+	}
+	for i := len(words) - 8; i >= 0; i -= 8 {
+		prev := k.c
+		if i > 0 {
+			prev = binary.LittleEndian.Uint64(words[i-8:])
+		}
+		x := binary.LittleEndian.Uint64(words[i:]) - (bits.RotateLeft64(prev, rotF) ^ k.b)
+		binary.LittleEndian.PutUint64(words[i:], sub(sInv, x*c.mFInv)^k.a)
+	}
+}
+
+// sub substitutes every byte of x through the table s.
+func sub(s *[256]byte, x uint64) uint64 {
+	return uint64(s[byte(x)]) |
+		uint64(s[byte(x>>8)])<<8 |
+		uint64(s[byte(x>>16)])<<16 |
+		uint64(s[byte(x>>24)])<<24 |
+		uint64(s[byte(x>>32)])<<32 |
+		uint64(s[byte(x>>40)])<<40 |
+		uint64(s[byte(x>>48)])<<48 |
+		uint64(s[byte(x>>56)])<<56
+}
+
+// tailWord reads up to 8 tail bytes as a little-endian number.
+func tailWord(tail []byte) uint64 {
+	var w [8]byte
+	copy(w[:], tail)
+	return binary.LittleEndian.Uint64(w[:])
 }
 
 // stream returns the ChaCha20 keystream under c.key with nonce
@@ -264,10 +350,15 @@ func (c *Cipher) params(idx uint64) (ks *chacha20.Cipher, mask uint16, p1, p2 ui
 	return ks, binary.BigEndian.Uint16(h[0:2]), binary.BigEndian.Uint32(h[2:6]), binary.BigEndian.Uint32(h[6:10])
 }
 
-// roundKeys reads 3 bytes (ka, kb, kc) per round from ks.
-func roundKeys(ks *chacha20.Cipher, rounds int) []byte {
-	rk := make([]byte, 3*rounds)
-	ks.XORKeyStream(rk, rk)
+// roundKeys reads 24 bytes (a, b, c, little-endian) per round from ks.
+func roundKeys(ks *chacha20.Cipher, rounds int) []roundKey {
+	raw := make([]byte, 24*rounds)
+	ks.XORKeyStream(raw, raw)
+	rk := make([]roundKey, rounds)
+	for i := range rk {
+		r := raw[24*i:]
+		rk[i] = roundKey{binary.LittleEndian.Uint64(r), binary.LittleEndian.Uint64(r[8:]), binary.LittleEndian.Uint64(r[16:])}
+	}
 	return rk
 }
 
