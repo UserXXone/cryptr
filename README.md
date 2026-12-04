@@ -88,7 +88,18 @@ quarter of the padded size.
 ### Removing originals
 
 `--remove-original` deletes an original only after its sealed copy has been
-decrypted and the SHA-256 of the result matched the original.
+decrypted and the SHA-256 of the result matched the original. If that check
+fails, the sealed copy is deleted instead and the original kept. An original
+whose size, modification time or inode changed while it was being sealed is
+kept too, with a warning.
+
+### What gets sealed
+
+Paths named on the command line must be regular files or directories; a
+symbolic link or special file there is an error. Inside directories,
+symbolic links and special files are skipped with a message. The output
+directory may not be one of the input directories; when it lies inside one,
+it is skipped.
 
 ## Live mode (encrypted folder)
 

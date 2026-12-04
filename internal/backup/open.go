@@ -122,9 +122,9 @@ func (m markedReader) Read(p []byte) (int, error) {
 // findSealed lists the sealed files in paths, walking directories, in order.
 // A file reached twice (same inode) is listed once.
 func findSealed(paths []string, o OpenOptions) ([]string, error) {
-	absOut, err := filepath.Abs(o.OutDir)
+	outInfo, err := os.Stat(o.OutDir)
 	if err != nil {
-		return nil, err
+		outInfo = nil // not there yet: cannot be an input
 	}
 	type inode struct{ dev, ino uint64 }
 	seen := map[inode]bool{}
@@ -148,12 +148,15 @@ func findSealed(paths []string, o OpenOptions) ([]string, error) {
 		case info.Mode().IsRegular():
 			add(p, info)
 		case info.IsDir():
+			if outInfo != nil && os.SameFile(info, outInfo) {
+				return nil, sameAsOutDir(p)
+			}
 			err := filepath.WalkDir(p, func(fp string, d fs.DirEntry, werr error) error {
 				if werr != nil {
 					return werr
 				}
 				if d.IsDir() {
-					if abs, e := filepath.Abs(fp); e == nil && abs == absOut {
+					if isDir(d, outInfo) {
 						return filepath.SkipDir
 					}
 					return nil
@@ -177,7 +180,7 @@ func findSealed(paths []string, o OpenOptions) ([]string, error) {
 				return nil, fmt.Errorf("%s: %w", p, err)
 			}
 		default:
-			logf(o.Log, "skip %s: not a regular file", p)
+			return nil, notFileOrDir(p)
 		}
 	}
 	return files, nil

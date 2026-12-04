@@ -49,13 +49,13 @@ func SealPaths(master *[32]byte, paths []string, o SealOptions) (int, error) {
 	if o.MinChars > maxMinChars {
 		return 0, fmt.Errorf("min length %d too large (max %d)", o.MinChars, maxMinChars)
 	}
-	if err := checkTopNames(paths); err != nil {
+	if err := checkInputs(paths, o.OutDir); err != nil {
 		return 0, err
 	}
 	if err := os.MkdirAll(o.OutDir, 0o755); err != nil {
 		return 0, err
 	}
-	absOut, err := filepath.Abs(o.OutDir)
+	outInfo, err := os.Stat(o.OutDir)
 	if err != nil {
 		return 0, err
 	}
@@ -104,7 +104,7 @@ func SealPaths(master *[32]byte, paths []string, o SealOptions) (int, error) {
 					return err
 				}
 				if d.IsDir() {
-					if fp == absOut {
+					if isDir(d, outInfo) {
 						return filepath.SkipDir
 					}
 					return nil
@@ -135,10 +135,32 @@ func SealPaths(master *[32]byte, paths []string, o SealOptions) (int, error) {
 				return count, fmt.Errorf("%s: %w", p, err)
 			}
 		default:
-			logf(o.Log, "skip %s: not a regular file", p)
+			return count, notFileOrDir(p)
 		}
 	}
 	return count, nil
+}
+
+// notFileOrDir is the error for an input named on the command line that is
+// neither a regular file nor a directory.
+func notFileOrDir(p string) error {
+	return fmt.Errorf("%s: not a regular file or directory (symbolic links and special files are not handled)", p)
+}
+
+// sameAsOutDir is the error for an input directory that is the output
+// directory itself.
+func sameAsOutDir(p string) error {
+	return fmt.Errorf("%s is the output directory; choose another output directory", p)
+}
+
+// isDir reports whether the directory entry d is the directory out (nil:
+// never). The check uses the inode, so it holds through symlinks.
+func isDir(d fs.DirEntry, out fs.FileInfo) bool {
+	if out == nil {
+		return false
+	}
+	info, err := d.Info()
+	return err == nil && os.SameFile(info, out)
 }
 
 // topName is the first element of the names an input is stored under: the
@@ -155,11 +177,27 @@ func topName(p string) (string, error) {
 	return name, nil
 }
 
-// checkTopNames refuses inputs that would be stored under the same name
-// (for example a/x and b/x), before anything is written.
-func checkTopNames(paths []string) error {
+// checkInputs runs before anything is written. It refuses inputs that are
+// not regular files or directories, an input directory that is the output
+// directory, and inputs that would be stored under the same name (for
+// example a/x and b/x).
+func checkInputs(paths []string, outDir string) error {
+	outInfo, err := os.Stat(outDir)
+	if err != nil {
+		outInfo = nil // not there yet: cannot be an input
+	}
 	seen := map[string]string{}
 	for _, p := range paths {
+		info, err := os.Lstat(p)
+		if err != nil {
+			return fmt.Errorf("%s: %w", p, err)
+		}
+		if !info.Mode().IsRegular() && !info.IsDir() {
+			return notFileOrDir(p)
+		}
+		if outInfo != nil && os.SameFile(info, outInfo) {
+			return sameAsOutDir(p)
+		}
 		name, err := topName(p)
 		if err != nil {
 			return fmt.Errorf("%s: %w", p, err)
@@ -182,6 +220,10 @@ func randomName() (string, error) {
 	}
 	return hex.EncodeToString(b[:]), nil
 }
+
+// afterSealHook, if set, runs after a sealed file was written and before it
+// is verified and the original removed. Only tests set it.
+var afterSealHook func(sealedPath, original string)
 
 func sealFile(master *[32]byte, alpha *[85]byte, path, name string, o SealOptions) error {
 	f, err := os.Open(path)
@@ -218,12 +260,25 @@ func sealFile(master *[32]byte, alpha *[85]byte, path, name string, o SealOption
 		return err
 	}
 	logf(o.Log, "sealed %s -> %s", path, outName)
+	sealedPath := filepath.Join(o.OutDir, outName)
+	if afterSealHook != nil {
+		afterSealHook(sealedPath, path)
+	}
 	if o.RemoveOriginal {
 		var sum [32]byte
 		copy(sum[:], h.Sum(nil))
-		sealedPath := filepath.Join(o.OutDir, outName)
 		if err := verifySealed(o.Ctx, sealedPath, master, sum, meta.Size); err != nil {
-			return fmt.Errorf("verification failed, original kept: %w", err)
+			if rerr := os.Remove(sealedPath); rerr != nil {
+				return fmt.Errorf("verification failed, original kept (removing the sealed copy %s failed: %v): %w", sealedPath, rerr, err)
+			}
+			return fmt.Errorf("verification failed, original kept and sealed copy removed: %w", err)
+		}
+		// Keep an original that changed since sealing began: the sealed
+		// copy may not hold its current content.
+		now, err := os.Lstat(path)
+		if err != nil || !os.SameFile(info, now) || now.Size() != info.Size() || !now.ModTime().Equal(info.ModTime()) {
+			logf(o.Log, "warning: %s changed during sealing; original kept", path)
+			return nil
 		}
 		if err := os.Remove(path); err != nil {
 			return err
