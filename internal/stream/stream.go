@@ -39,18 +39,27 @@ type contentReader struct {
 	probed bool
 }
 
+// probe verifies, once, that src has no data beyond the declared size.
+func (c *contentReader) probe() error {
+	if c.probed {
+		return nil
+	}
+	c.probed = true
+	var b [1]byte
+	n, err := io.ReadFull(c.src, b[:])
+	if n > 0 {
+		return errors.New("stream: source longer than declared size")
+	}
+	if err != nil && err != io.EOF {
+		return err
+	}
+	return nil
+}
+
 func (c *contentReader) Read(p []byte) (int, error) {
 	if c.remain == 0 {
-		if !c.probed {
-			c.probed = true
-			var b [1]byte
-			n, err := io.ReadFull(c.src, b[:])
-			if n > 0 {
-				return 0, errors.New("stream: source longer than declared size")
-			}
-			if err != nil && err != io.EOF {
-				return 0, err
-			}
+		if err := c.probe(); err != nil {
+			return 0, err
 		}
 		return 0, io.EOF
 	}
@@ -92,7 +101,7 @@ func Seal(dst io.Writer, master *[32]byte, meta Meta, src io.Reader, padTo int64
 	hdr = binary.BigEndian.AppendUint64(hdr, uint64(meta.ModTime.UnixNano()))
 	hdr = binary.BigEndian.AppendUint16(hdr, uint16(len(meta.Name)))
 	hdr = append(hdr, meta.Name...)
-	if padTo < int64(len(hdr))+meta.Size {
+	if meta.Size > padTo-int64(len(hdr)) {
 		return errors.New("stream: padTo smaller than header plus content")
 	}
 
@@ -110,9 +119,10 @@ func Seal(dst io.Writer, master *[32]byte, meta Meta, src io.Reader, padTo int64
 	if _, err := dst.Write(fileID[:]); err != nil {
 		return err
 	}
+	cr := &contentReader{src: src, remain: meta.Size}
 	inner := io.LimitReader(io.MultiReader(
 		bytesReader(hdr),
-		&contentReader{src: src, remain: meta.Size},
+		cr,
 		zeroReader{},
 	), padTo)
 
@@ -137,7 +147,8 @@ func Seal(dst io.Writer, master *[32]byte, meta Meta, src io.Reader, padTo int64
 			return err
 		}
 	}
-	return nil
+	// With no padding the content reader is never read past its last byte.
+	return cr.probe()
 }
 
 type sliceReader struct {

@@ -169,3 +169,18 @@ func TestNoFixedPrefix(t *testing.T) {
 		t.Fatal("outputs share fixed bytes")
 	}
 }
+
+func TestLongSourceNoPadding(t *testing.T) {
+	hl := int64(23 + len(testMeta(0).Name))
+	for _, size := range []int{10, 0} {
+		var out bytes.Buffer
+		err := Seal(&out, key(1), testMeta(size), bytes.NewReader(content(size+40)), hl+int64(size), custom.Fast)
+		if err == nil {
+			t.Fatalf("size=%d: long source with padTo==hl+Size: no error", size)
+		}
+	}
+	// Exact source with no padding still works.
+	if err := Seal(io.Discard, key(1), testMeta(10), bytes.NewReader(content(10)), hl+10, custom.Fast); err != nil {
+		t.Fatal(err)
+	}
+}
