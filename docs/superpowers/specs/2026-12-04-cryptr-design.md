@@ -24,7 +24,7 @@ kırması gerekir.
 - Üç katmanlı şifreleme (bkz. §5).
 - Çıktıda programı ele veren sabit imza / "magic bytes" bulunmaz.
 - Yedek modu çıktısı, kullanıcının istediği gibi sembol-harf-rakam karışık uzun metindir
-  (küçük veriler için bile en az ~1000 karakter).
+  (küçük veriler için bile en az 2048 karakter; ayarlanabilir, üst sınır yok).
 
 ## 3. Hedef olmayanlar (ilk sürüm)
 
@@ -96,8 +96,17 @@ cryptr open    -k anahtar.key <yol>...   # çöz
 
 - Çıktı biçimi: **metin**. Şifreli baytlar, anahtara bağlı karıştırılmış ~90 karakterlik
   yazdırılabilir bir alfabeyle (harf, rakam, sembol) kodlanır.
-- Küçük veriler en az ~1000 karaktere **dolgu** ile tamamlanır; boyut ayrıca yuvarlanarak
-  gerçek boyut gizlenir.
+- **Uzunluk ve dolgu** (amaç: gerçek veri boyutunu gizlemek; uzunluk tek başına
+  kırmayı zorlaştırmaz):
+  1. **Ayarlanabilir alt sınır:** varsayılan 2048 karakter; `--min-length N` ile
+     istenen değer verilir, üst sınır yoktur. Bu bir tabandır: büyük veriler
+     doğal olarak çok daha uzun çıktı üretir.
+  2. **Padmé dolgusu:** her çıktı boyutu kademelere yuvarlanır; yakın boyuttaki
+     dosyalar aynı uzunlukta görünür. Ek yük en fazla ~%12.
+  3. **`--paranoid` (isteğe bağlı):** Padmé'nin üstüne rastgele miktarda ek dolgu;
+     aynı dosya her şifrelemede farklı uzunlukta çıkar. Bedeli ek disk alanı.
+  - Dolgu şifreleme katmanlarının **içinde** yer alır (saldırgan dolguyu veriden
+    ayıramaz); gerçek uzunluk şifreli başlıkta saklanır.
 - Dosya adları ve dizin yapısı şifreli başlığın içinde saklanır; diskteki çıktı adları
   rastgeledir.
 - Orijinal dosya, şifreli kopya geri çözülüp doğrulanmadan silinmez; silme isteğe
@@ -161,6 +170,7 @@ kütüphanesi.
 - Go dili; anahtar dosyası + parola (Argon2id) modeli.
 - Yedek modu metin, canlı mod ham bayt biçimi.
 - Parça boyutları (64 KiB / 4 KiB), tur aralığı (16–4096), Argon2id parametreleri.
+- Dolgu: varsayılan alt sınır 2048 karakter + Padmé; `--paranoid` isteğe bağlı.
 - Dosya adlarının şifrelenmesi.
 - İlk sürüm yalnızca Linux.
 
