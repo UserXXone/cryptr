@@ -1,0 +1,200 @@
+package backup
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+
+	"github.com/UserXXone/cryptr/internal/custom"
+	"github.com/UserXXone/cryptr/internal/keys"
+	"github.com/UserXXone/cryptr/internal/stream"
+	"github.com/UserXXone/cryptr/internal/textenc"
+)
+
+const (
+	alphabetInfo   = "cryptr/v1/alphabet"
+	defaultMinChar = 2048
+	maxMinChars    = int64(1) << 40
+)
+
+// SealOptions configures SealPaths.
+type SealOptions struct {
+	OutDir         string
+	MinChars       int64 // <= 0 means 2048
+	Paranoid       bool
+	RemoveOriginal bool
+	Strength       custom.Strength
+	Log            io.Writer // may be nil
+}
+
+func logf(w io.Writer, format string, a ...any) {
+	if w != nil {
+		fmt.Fprintf(w, format+"\n", a...)
+	}
+}
+
+// SealPaths seals every regular file in paths (directories recursively) into
+// OutDir, returning the number of files sealed. It stops at the first error.
+func SealPaths(master *[32]byte, paths []string, o SealOptions) (int, error) {
+	if o.MinChars <= 0 {
+		o.MinChars = defaultMinChar
+	}
+	if o.MinChars > maxMinChars {
+		return 0, fmt.Errorf("min length %d too large (max %d)", o.MinChars, maxMinChars)
+	}
+	if err := os.MkdirAll(o.OutDir, 0o755); err != nil {
+		return 0, err
+	}
+	absOut, err := filepath.Abs(o.OutDir)
+	if err != nil {
+		return 0, err
+	}
+	vk := keys.VolumeKey(master, alphabetInfo)
+	alpha := textenc.Alphabet(vk)
+
+	count := 0
+	for _, p := range paths {
+		info, err := os.Lstat(p)
+		if err != nil {
+			return count, fmt.Errorf("%s: %w", p, err)
+		}
+		switch {
+		case info.Mode().IsRegular():
+			if err := sealFile(master, &alpha, p, filepath.Base(p), o); err != nil {
+				return count, fmt.Errorf("%s: %w", p, err)
+			}
+			count++
+		case info.IsDir():
+			abs, err := filepath.Abs(p)
+			if err != nil {
+				return count, fmt.Errorf("%s: %w", p, err)
+			}
+			prefix := filepath.Base(abs)
+			if prefix == "/" || prefix == "." || prefix == string(filepath.Separator) {
+				prefix = ""
+			}
+			err = filepath.WalkDir(abs, func(fp string, d fs.DirEntry, werr error) error {
+				if werr != nil {
+					return werr
+				}
+				if d.IsDir() {
+					if fp == absOut {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				if !d.Type().IsRegular() {
+					logf(o.Log, "skip %s: not a regular file", fp)
+					return nil
+				}
+				rel, rerr := filepath.Rel(abs, fp)
+				if rerr != nil {
+					return rerr
+				}
+				name := filepath.ToSlash(rel)
+				if prefix != "" {
+					name = prefix + "/" + name
+				}
+				if serr := sealFile(master, &alpha, fp, name, o); serr != nil {
+					return fmt.Errorf("%s: %w", fp, serr)
+				}
+				count++
+				return nil
+			})
+			if err != nil {
+				return count, fmt.Errorf("%s: %w", p, err)
+			}
+		default:
+			logf(o.Log, "skip %s: not a regular file", p)
+		}
+	}
+	return count, nil
+}
+
+func randomName() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+func sealFile(master *[32]byte, alpha *[85]byte, path, name string, o SealOptions) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("not a regular file")
+	}
+	meta := stream.Meta{Name: name, Mode: info.Mode().Perm(), ModTime: info.ModTime(), Size: info.Size()}
+	padTo := stream.Plan(meta.Size, len(name), o.MinChars, o.Paranoid)
+
+	outName, err := randomName()
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	err = writeAtomic(o.OutDir, outName, func(w io.Writer) error {
+		enc := textenc.NewEncoder(w, alpha)
+		if err := stream.Seal(enc, master, meta, io.TeeReader(f, h), padTo, o.Strength); err != nil {
+			return err
+		}
+		return enc.Close()
+	})
+	if err != nil {
+		return err
+	}
+	logf(o.Log, "sealed %s -> %s", path, outName)
+	if o.RemoveOriginal {
+		var sum [32]byte
+		copy(sum[:], h.Sum(nil))
+		sealedPath := filepath.Join(o.OutDir, outName)
+		if err := verifySealed(sealedPath, master, sum, meta.Size); err != nil {
+			return fmt.Errorf("verification failed, original kept: %w", err)
+		}
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+		logf(o.Log, "removed original %s", path)
+	}
+	return nil
+}
+
+// verifySealed re-opens a sealed file, decrypts it fully and compares the
+// SHA-256 and size of the content with the expected values.
+func verifySealed(sealedPath string, master *[32]byte, want [32]byte, size int64) error {
+	f, err := os.Open(sealedPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	vk := keys.VolumeKey(master, alphabetInfo)
+	alpha := textenc.Alphabet(vk)
+	meta, content, err := stream.Open(textenc.NewDecoder(f, &alpha), master)
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, content)
+	if err != nil {
+		return err
+	}
+	if n != size || meta.Size != size {
+		return fmt.Errorf("size mismatch: got %d, want %d", n, size)
+	}
+	if string(h.Sum(nil)) != string(want[:]) {
+		return fmt.Errorf("sha-256 mismatch")
+	}
+	return nil
+}
