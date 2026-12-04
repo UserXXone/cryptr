@@ -101,6 +101,11 @@ type Content struct {
 	master               [32]byte
 	roundsMin, roundsMax int             // live rounds range per block write
 	ciph                 *cascade.Cipher // nil while the cipher file is empty
+
+	// writeHook, if set, replaces f.WriteAt for block writes. Only tests set
+	// it, to make a write fail part-way as a full disk or a file-size limit
+	// would.
+	writeHook func(p []byte, off int64) (int, error)
 }
 
 // OpenContent wraps f, an *os.File opened for reading (and writing, for the
@@ -187,8 +192,8 @@ func (c *Content) newHeader() ([]byte, error) {
 	return id[:], nil
 }
 
-// abandonHeader undoes newHeader after a failed first write that committed
-// nothing: the file goes back to empty (best effort).
+// abandonHeader undoes newHeader after a failed first write: the file goes
+// back to empty (best effort).
 func (c *Content) abandonHeader() {
 	_ = c.f.Truncate(0)
 	c.ciph = nil
@@ -224,67 +229,141 @@ func (c *Content) writeBlock(idx int64, final bool, p, hdr []byte) error {
 		ct = append(append(make([]byte, 0, len(hdr)+len(ct)), hdr...), ct...)
 		off = 0
 	}
-	if _, err := c.f.WriteAt(ct, off); err != nil {
+	write := c.f.WriteAt
+	if c.writeHook != nil {
+		write = c.writeHook
+	}
+	if _, err := write(ct, off); err != nil {
 		return fmt.Errorf("livefs: write block %d: %w", idx, err)
 	}
 	return nil
 }
 
+// blockAfter returns the plaintext block idx holds once p is written at off
+// into a file of plaintext size size (bytes in [size, off) become zeros), and
+// how many bytes of p it carries. old, if non-nil, is the block's current
+// plaintext; otherwise the block is read when its old bytes are needed.
+func (c *Content) blockAfter(idx int64, p []byte, off, size int64, old []byte) ([]byte, int, error) {
+	end := off + int64(len(p))
+	bStart := idx * blockSize
+	newLen := blockLen(idx, max(size, end))
+	pLo, pHi := max(off, bStart), min(end, bStart+newLen) // part of p in this block
+	carried := int(max(0, pHi-pLo))
+	switch {
+	case pLo == bStart && pHi == bStart+newLen: // p covers the whole block
+		return p[pLo-off : pHi-off], carried, nil
+	case carried == 0 && blockLen(idx, size) == 0: // new block entirely in the gap
+		return zeroBlock[:newLen], 0, nil
+	}
+	// Read-modify-write (or a re-seal with a new final flag).
+	buf := make([]byte, newLen)
+	if blockLen(idx, size) > 0 {
+		if old == nil {
+			var err error
+			if old, err = c.readBlock(idx, size); err != nil {
+				return nil, 0, err
+			}
+		}
+		copy(buf, old)
+	}
+	if carried > 0 {
+		copy(buf[pLo-bStart:], p[pLo-off:pHi-off])
+	}
+	return buf, carried, nil
+}
+
 // writeRange writes p at off into a file of plaintext size size; bytes in
 // [size, off) become zeros, and the new size is max(size, off+len(p)). Every
-// block whose content or final flag changes is re-sealed: when the file
-// grows past its old last block, that block is re-sealed as non-final. Gap
-// blocks are processed one block at a time. hdr is newHeader's result
-// (non-nil only when size == 0). It returns how many bytes of p were
-// committed. Callers ensure off+len(p) > 0.
+// block whose content or final flag changes is re-sealed. hdr is newHeader's
+// result (non-nil only when size == 0). Callers ensure off+len(p) > 0.
+//
+// A write inside the file re-seals its blocks in place and returns how many
+// bytes of p were committed. A write that grows the file goes through grow,
+// which commits all of p or, on error, nothing.
 func (c *Content) writeRange(hdr, p []byte, off, size int64) (int, error) {
 	end := off + int64(len(p))
-	newSize := max(size, end)
-	first := off / blockSize
-	if newSize > size {
-		if size == 0 {
-			first = 0 // the whole gap from the start
-		} else {
-			first = min(first, lastBlock(size)) // extend or re-seal the old last block
-		}
+	if end > size {
+		return c.grow(hdr, p, off, size)
 	}
-	newLast := lastBlock(newSize)
 	n := 0
-	for idx := first; idx <= lastBlock(end); idx++ {
-		bStart := idx * blockSize
-		newLen := blockLen(idx, newSize)
-		pLo, pHi := max(off, bStart), min(end, bStart+newLen) // part of p in this block
-		var buf []byte
-		switch {
-		case pLo == bStart && pHi == bStart+newLen: // p covers the whole block
-			buf = p[pLo-off : pHi-off]
-		case pLo >= pHi && blockLen(idx, size) == 0: // new block entirely in the gap
-			buf = zeroBlock[:newLen]
-		default: // read-modify-write (or re-seal with a new final flag)
-			buf = make([]byte, newLen)
-			if blockLen(idx, size) > 0 {
-				old, err := c.readBlock(idx, size)
-				if err != nil {
-					return n, err
-				}
-				copy(buf, old)
-			}
-			if pLo < pHi {
-				copy(buf[pLo-bStart:], p[pLo-off:pHi-off])
-			}
-		}
-		var h []byte
-		if idx == 0 {
-			h = hdr
-		}
-		if err := c.writeBlock(idx, idx == newLast, buf, h); err != nil {
+	for idx := off / blockSize; idx <= lastBlock(end); idx++ {
+		buf, k, err := c.blockAfter(idx, p, off, size, nil)
+		if err != nil {
 			return n, err
 		}
-		if pLo < pHi {
-			n += int(pHi - pLo)
+		if err := c.writeBlock(idx, idx == lastBlock(size), buf, nil); err != nil {
+			return n, err
 		}
+		n += k
 	}
 	return n, nil
+}
+
+// grow is writeRange for a write that ends past the current size. The old
+// last block must become non-final (or longer), and until that happens the
+// file on disk still reads as its old self. So the blocks past the old end
+// (gap blocks one at a time) are written first, then the old blocks p
+// overwrites, and the old last block last of all. If any step fails, the
+// file is cut back to its old size and the old last block, if it was
+// touched, re-sealed as final from its kept plaintext (best effort); the
+// error is returned with 0 bytes written.
+func (c *Content) grow(hdr, p []byte, off, size int64) (int, error) {
+	end := off + int64(len(p))
+	newLast := lastBlock(end)
+	oldLast := int64(-1) // no old blocks
+	var oldTail, lastBuf []byte
+	if size > 0 {
+		oldLast = lastBlock(size)
+		// Kept for the rollback. If the block cannot be read (damaged), p
+		// may still replace it whole; blockAfter fails if it needs it.
+		oldTail, _ = c.readBlock(oldLast, size)
+		var err error
+		if lastBuf, _, err = c.blockAfter(oldLast, p, off, size, oldTail); err != nil {
+			return 0, err // nothing written yet
+		}
+	}
+	touched := false // the old last block has been (partly) overwritten
+	err := func() error {
+		for idx := oldLast + 1; idx <= newLast; idx++ {
+			buf, _, err := c.blockAfter(idx, p, off, size, nil)
+			if err != nil {
+				return err
+			}
+			var h []byte
+			if idx == 0 {
+				h = hdr
+			}
+			if err := c.writeBlock(idx, idx == newLast, buf, h); err != nil {
+				return err
+			}
+		}
+		for idx := max(0, min(off/blockSize, oldLast)); idx < oldLast; idx++ {
+			buf, _, err := c.blockAfter(idx, p, off, size, nil)
+			if err != nil {
+				return err
+			}
+			if err := c.writeBlock(idx, false, buf, nil); err != nil {
+				return err
+			}
+		}
+		if oldLast >= 0 {
+			touched = true
+			return c.writeBlock(oldLast, oldLast == newLast, lastBuf, nil)
+		}
+		return nil
+	}()
+	if err != nil {
+		if size == 0 {
+			c.abandonHeader()
+		} else {
+			_ = c.f.Truncate(CipherSize(size))
+			if touched && oldTail != nil {
+				_ = c.writeBlock(oldLast, true, oldTail, nil)
+			}
+		}
+		return 0, err
+	}
+	return len(p), nil
 }
 
 // ReadAt implements io.ReaderAt over the plaintext. Blocks that fail to
@@ -344,11 +423,7 @@ func (c *Content) WriteAt(p []byte, off int64) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	n, err := c.writeRange(hdr, p, off, size)
-	if err != nil && hdr != nil && n == 0 {
-		c.abandonHeader()
-	}
-	return n, err
+	return c.writeRange(hdr, p, off, size)
 }
 
 // Truncate sets the plaintext size to n, zero-filling when growing.
@@ -380,13 +455,8 @@ func (c *Content) Truncate(n int64) error {
 		if err != nil {
 			return err
 		}
-		if _, err := c.writeRange(hdr, nil, n, size); err != nil {
-			if hdr != nil {
-				c.abandonHeader()
-			}
-			return err
-		}
-		return nil
+		_, err = c.writeRange(hdr, nil, n, size) // rolls back on error
+		return err
 	}
 	// Shrink: decrypt the new last block, cut it to its new length (a no-op
 	// at a block boundary), re-seal it in place as final, then cut the file.
