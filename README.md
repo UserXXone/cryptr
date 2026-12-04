@@ -76,9 +76,11 @@ decrypted and the SHA-256 of the result matched the original.
 
 Live mode keeps a folder encrypted on disk and shows its decrypted view at a
 mountpoint, through FUSE on Linux. Programs work at the mountpoint as in any
-folder, with random reads and writes, so databases such as MySQL and SQLite
-run on it unchanged. The encrypted folder holds only encrypted names and
-encrypted 4 KiB blocks (raw bytes, not text: 58 bytes of overhead per block).
+folder, with random reads and writes. It has been tested with SQLite
+(rollback journal and WAL modes); MySQL and PostgreSQL should work the same
+way but have not been tested yet. The encrypted folder holds only encrypted
+names and encrypted 4 KiB blocks (raw bytes, not text: 58 bytes of overhead
+per block).
 
 It needs FUSE 3 (`fusermount3`, package `fuse3` on Debian and Ubuntu).
 
@@ -104,6 +106,8 @@ change the encrypted folder itself while it is mounted.
 
 ### MySQL and MariaDB
 
+These steps have not been tested with a real MySQL or MariaDB server yet.
+
 1. Mount with `--allow-other`, so that the `mysql` user (and root) can use
    the mount. When `cryptr mount` does not run as root, first add the line
    `user_allow_other` to `/etc/fuse.conf`. With `--allow-other` the kernel
@@ -112,20 +116,49 @@ change the encrypted folder itself while it is mounted.
 
        ./cryptr mount -k my.key --allow-other /srv/vault /mnt/vault
 
-2. Create the data directory inside the mount and give it to MySQL:
+2. Let other users pass through the mount root. Its mode and owner are those
+   of the encrypted folder itself, which `init` created as 0700, so mysqld
+   could not reach its data directory. Mode 711 lets it pass without listing
+   the root. This changes the mode of the encrypted folder `/srv/vault` too
+   (its names stay encrypted):
+
+       chmod 711 /mnt/vault
+
+3. Create the data directory inside the mount and give it to MySQL:
 
        mkdir /mnt/vault/mysql
        chown mysql:mysql /mnt/vault/mysql
        chmod 750 /mnt/vault/mysql
 
-3. Set `datadir = /mnt/vault/mysql` in the `[mysqld]` section of the MySQL
+4. Set `datadir = /mnt/vault/mysql` in the `[mysqld]` section of the MySQL
    configuration, then initialise a new data directory or copy an existing
-   one in while mysqld is stopped. On systems with AppArmor (Ubuntu), allow
-   the new path in mysqld's profile.
+   one in, with mysqld stopped. On systems with AppArmor (Ubuntu), allow the
+   new path in mysqld's profile.
 
-4. The mount must be up before mysqld starts, and mysqld must stop before the
-   folder is unmounted. With systemd, run `cryptr mount` as its own service
-   and give the MySQL service `Requires=` and `After=` on it.
+5. Order: mount first, then start mysqld; stop mysqld before unmounting.
+   With systemd, run the mount as its own service that counts as started
+   only once the folder is mounted, for example
+   `/etc/systemd/system/cryptr-vault.service`:
+
+       [Unit]
+       Description=cryptr encrypted folder /mnt/vault
+
+       [Service]
+       ExecStart=/usr/local/bin/cryptr mount -k /etc/cryptr/my.key --password-file /etc/cryptr/password --allow-other /srv/vault /mnt/vault
+       ExecStartPost=/bin/sh -c 'until mountpoint -q /mnt/vault; do sleep 0.5; done'
+
+       [Install]
+       WantedBy=multi-user.target
+
+   and tie MySQL to it (`systemctl edit mysql`, or `mariadb`):
+
+       [Unit]
+       Requires=cryptr-vault.service
+       After=cryptr-vault.service
+
+   systemd then starts mysqld only after the mount is up, and on stop or
+   shutdown stops mysqld first. Stopping the mount service sends SIGTERM,
+   which unmounts.
 
 ### Speed
 

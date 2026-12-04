@@ -912,10 +912,42 @@ func TestMountAllowOther(t *testing.T) {
 		}
 	}
 
-	// The mount root shows the cipher dir's 0700 until opened up.
-	if out, err := asNobody(t, "ls "+mnt); err == nil {
-		t.Fatalf("other user listed a 0700 root: %q", out)
+	// The README's MySQL steps, with uid 65534 standing in for mysql:
+	// a data directory owned by the service user, 0750.
+	datadir := filepath.Join(mnt, "mysql")
+	if err := os.Mkdir(datadir, 0o755); err != nil {
+		t.Fatal(err)
 	}
+	if err := os.Chown(datadir, 65534, 65534); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(datadir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	probe := "umask 007; echo hello > " + datadir + "/probe && cat " + datadir + "/probe"
+	// The mount root shows the cipher dir's 0700 (from init), so the
+	// service user cannot even reach its data directory...
+	if out, err := asNobody(t, probe); err == nil {
+		t.Fatalf("other user passed a 0700 mount root: %q", out)
+	}
+	// ...until the root is opened for traversal (README: chmod 711), which
+	// sets the mode of the encrypted folder itself. Listing stays closed.
+	if err := os.Chmod(mnt, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := os.Stat(cipherDir); err != nil || st.Mode().Perm() != 0o711 {
+		t.Fatalf("encrypted folder after chmod 711 on the mount root: %v %v", st, err)
+	}
+	if out, err := asNobody(t, probe); err != nil || out != "hello" {
+		t.Fatalf("service user in its data directory: %q %v", out, err)
+	}
+	if out, err := asNobody(t, "ls "+mnt); err == nil {
+		t.Fatalf("other user listed a 0711 root: %q", out)
+	}
+	if st, err := os.Stat(datadir + "/probe"); err != nil || st.Sys().(*syscall.Stat_t).Uid != 65534 || st.Mode().Perm() != 0o660 {
+		t.Fatalf("file created by the service user: %v %v", st, err)
+	}
+
 	if err := os.Chmod(mnt, 0o755); err != nil {
 		t.Fatal(err)
 	}
