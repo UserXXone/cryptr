@@ -47,12 +47,20 @@ func SealPaths(master *[32]byte, paths []string, o SealOptions) (int, error) {
 	if o.MinChars > maxMinChars {
 		return 0, fmt.Errorf("min length %d too large (max %d)", o.MinChars, maxMinChars)
 	}
+	if err := checkTopNames(paths); err != nil {
+		return 0, err
+	}
 	if err := os.MkdirAll(o.OutDir, 0o755); err != nil {
 		return 0, err
 	}
 	absOut, err := filepath.Abs(o.OutDir)
 	if err != nil {
 		return 0, err
+	}
+	if es, err := os.ReadDir(o.OutDir); err != nil {
+		return 0, err
+	} else if len(es) > 0 {
+		logf(o.Log, "warning: output directory is not empty; when opening, the newest version of each file wins")
 	}
 	vk := keys.VolumeKey(master, alphabetInfo)
 	alpha := textenc.Alphabet(vk)
@@ -65,7 +73,11 @@ func SealPaths(master *[32]byte, paths []string, o SealOptions) (int, error) {
 		}
 		switch {
 		case info.Mode().IsRegular():
-			if err := sealFile(master, &alpha, p, filepath.Base(p), o); err != nil {
+			name, err := topName(p)
+			if err != nil {
+				return count, fmt.Errorf("%s: %w", p, err)
+			}
+			if err := sealFile(master, &alpha, p, name, o); err != nil {
 				return count, fmt.Errorf("%s: %w", p, err)
 			}
 			count++
@@ -74,9 +86,9 @@ func SealPaths(master *[32]byte, paths []string, o SealOptions) (int, error) {
 			if err != nil {
 				return count, fmt.Errorf("%s: %w", p, err)
 			}
-			prefix := filepath.Base(abs)
-			if prefix == "/" || prefix == "." || prefix == string(filepath.Separator) {
-				prefix = ""
+			prefix, err := topName(abs)
+			if err != nil {
+				return count, fmt.Errorf("%s: %w", p, err)
 			}
 			err = filepath.WalkDir(abs, func(fp string, d fs.DirEntry, werr error) error {
 				if werr != nil {
@@ -114,6 +126,40 @@ func SealPaths(master *[32]byte, paths []string, o SealOptions) (int, error) {
 		}
 	}
 	return count, nil
+}
+
+// topName is the first element of the names an input is stored under: the
+// base name of a file or directory ("" for the root directory).
+func topName(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	name := filepath.Base(abs)
+	if name == string(filepath.Separator) || name == "." {
+		name = ""
+	}
+	return name, nil
+}
+
+// checkTopNames refuses inputs that would be stored under the same name
+// (for example a/x and b/x), before anything is written.
+func checkTopNames(paths []string) error {
+	seen := map[string]string{}
+	for _, p := range paths {
+		name, err := topName(p)
+		if err != nil {
+			return fmt.Errorf("%s: %w", p, err)
+		}
+		if name == "" {
+			continue
+		}
+		if prev, ok := seen[name]; ok {
+			return fmt.Errorf("%s and %s would both be stored as %q; seal them into separate output directories", prev, p, name)
+		}
+		seen[name] = p
+	}
+	return nil
 }
 
 func randomName() (string, error) {

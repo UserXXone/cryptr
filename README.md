@@ -36,6 +36,24 @@ Open them again:
 Flags must come before the paths. `open` refuses to overwrite existing files
 unless `--force` is given.
 
+### Repeated backups
+
+Use a fresh, empty output directory for every backup run, for example one
+named after the date (`sealed/2026-12-04/`). Sealed file names are random, so
+sealing the same file again into the same directory adds a second sealed copy
+next to the first; `seal` warns when the output directory is not empty.
+
+When the files given to `open` hold several versions of the same file (the
+same stored path), only the version with the newest modification time is
+restored and the others are listed in a warning. If two versions have the
+same modification time, `open` cannot tell which is newer and stops with an
+error naming both sealed files, before restoring anything; open one of them
+on its own. `--force` only allows overwriting existing files on disk; it does
+not change which version is chosen.
+
+Two inputs that would be stored under the same name in one run (for example
+`seal ... a/report.pdf b/report.pdf`) are refused before anything is written.
+
 ### Passwords
 
 The password is taken from, in order: `--password-file FILE` (one trailing
