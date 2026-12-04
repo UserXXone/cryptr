@@ -4,6 +4,7 @@ import (
 	"bytes"
 	crand "crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"math/rand"
@@ -180,12 +181,9 @@ func TestSizeMath(t *testing.T) {
 		}
 	}
 
-	if got, err := PlainSize(HeaderLen); err != nil || got != 0 {
-		t.Errorf("PlainSize(32) = %d, %v, want 0 (header only)", got, err)
-	}
-
 	invalid := []int64{
 		-1, math.MinInt64, 1, 31,
+		HeaderLen,   // header only: no such state exists
 		33, 32 + 58, // 1..58 bytes after the header
 		32 + tCBlock + 1, 32 + tCBlock + 58,
 		5444730912 + 1, 5444730912 + 58,
@@ -207,16 +205,13 @@ func TestSizeMath(t *testing.T) {
 			continue
 		}
 		valid++
-		if cs == HeaderLen { // header only: the one size CipherSize never produces
-			continue
-		}
 		if back := CipherSize(ps); back != cs {
 			t.Fatalf("CipherSize(PlainSize(%d) = %d) = %d", cs, ps, back)
 		}
 	}
-	// cs 0 and 32, then one cipher size per plaintext size 1..maxPS, where
-	// the largest cs below limit is limit-1 = 32 + 3*4154 + (209 + 58).
-	if want := 2 + 3*tBlock + (limit - 1 - HeaderLen - 3*tCBlock - cascade.BlockOverhead); valid != want {
+	// cs 0, then one cipher size per plaintext size 1..maxPS, where the
+	// largest cs below limit is limit-1 = 32 + 3*4154 + (209 + 58).
+	if want := 1 + 3*tBlock + (limit - 1 - HeaderLen - 3*tCBlock - cascade.BlockOverhead); valid != want {
 		t.Fatalf("valid cipher sizes below %d: %d, want %d", limit, valid, want)
 	}
 	for ps := int64(0); ps <= 3*tBlock+10; ps++ {
@@ -248,7 +243,9 @@ func TestLargeOffsets(t *testing.T) {
 	f := newFile(t)
 	m := testMaster(t)
 	c := openContent(t, f, m)
-	first := randBytes(t, tBlock) // a full block 0 stays valid when the file grows
+	// Two blocks: block 0 is sealed non-final, so it stays valid when the
+	// file is grown externally (block 1, sealed final, does not).
+	first := randBytes(t, 2*tBlock)
 	mustWrite(t, c, first, 0)
 
 	big := int64(5 << 30)
@@ -258,6 +255,10 @@ func TestLargeOffsets(t *testing.T) {
 	if got := mustSize(t, c); got != big {
 		t.Fatalf("Size after external grow = %d, want %d", got, big)
 	}
+	// Make the (sparse) last block valid and final, so appending past it can
+	// re-seal it as non-final.
+	prev := randBytes(t, tBlock)
+	mustWrite(t, c, prev, big-tBlock)
 
 	payload := randBytes(t, tBlock+100)
 	mustWrite(t, c, payload, big)
@@ -290,8 +291,11 @@ func TestLargeOffsets(t *testing.T) {
 		t.Fatalf("reopened ReadAt = %d, %v", n, err)
 	}
 	got = make([]byte, tBlock)
-	if n, err := c2.ReadAt(got, 0); err != nil || n != tBlock || !bytes.Equal(got, first) {
+	if n, err := c2.ReadAt(got, 0); err != nil || n != tBlock || !bytes.Equal(got, first[:tBlock]) {
 		t.Fatalf("ReadAt(0) = %d, %v", n, err)
+	}
+	if n, err := c2.ReadAt(got, big-tBlock); err != nil || n != tBlock || !bytes.Equal(got, prev) {
+		t.Fatalf("ReadAt(big-4096) = %d, %v", n, err)
 	}
 	one := make([]byte, 1)
 	// The sparse (all-zero) middle is not a valid block.
@@ -448,7 +452,7 @@ func TestReadAtSemantics(t *testing.T) {
 
 func TestOpenContentErrors(t *testing.T) {
 	m := testMaster(t)
-	for _, size := range []int{1, 31, 33, 32 + 58} {
+	for _, size := range []int{1, 31, HeaderLen, 33, 32 + 58} {
 		f := newFile(t)
 		if _, err := f.Write(make([]byte, size)); err != nil {
 			t.Fatal(err)
@@ -550,19 +554,10 @@ func TestTamperedBlockReadFails(t *testing.T) {
 		}
 	}
 	// Every truncation of the cipher file is rejected: either the size is
-	// invalid or the shortened last block fails to authenticate.
-	for cut := 1; cut < len(clean)-HeaderLen; cut++ {
-		h := newFile(t)
-		if _, err := h.Write(clean[:len(clean)-cut]); err != nil {
-			t.Fatal(err)
-		}
-		ch, err := OpenContent(h, m, custom.Fast)
-		if err != nil {
-			continue
-		}
-		if n, err := ch.ReadAt(make([]byte, 100), 0); err == nil || n != 0 {
-			t.Fatalf("cut %d: ReadAt = %d, %v, want error", cut, n, err)
-		}
+	// invalid (1..90 bytes, header-only included) or the shortened last
+	// block fails to authenticate.
+	for cut := 1; cut < len(clean); cut++ {
+		failsToRead(t, m, clean[:len(clean)-cut], fmt.Sprintf("cut %d", cut))
 	}
 }
 
@@ -602,6 +597,130 @@ func TestBlockSwapFails(t *testing.T) {
 	}
 	if _, err := c.ReadAt(got, 2*tBlock); !errors.Is(err, cascade.ErrAuth) {
 		t.Fatalf("block from another file: err = %v, want ErrAuth", err)
+	}
+}
+
+// failsToRead asserts that the cipher bytes raw do not open as a readable
+// file: OpenContent, Size or a full ReadAt must fail, and a ReadAt failure
+// must be an authentication error, never io.EOF.
+func failsToRead(t *testing.T, m *[32]byte, raw []byte, what string) {
+	t.Helper()
+	h := newFile(t)
+	if _, err := h.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	c, err := OpenContent(h, m, custom.Fast)
+	if err != nil {
+		return
+	}
+	size, err := c.Size()
+	if err != nil {
+		return
+	}
+	n, err := c.ReadAt(make([]byte, size), 0)
+	if err == nil || errors.Is(err, io.EOF) || !errors.Is(err, cascade.ErrAuth) {
+		t.Fatalf("%s: ReadAt(all %d) = %d, %v; want ErrAuth", what, size, n, err)
+	}
+}
+
+// TestBlockBoundaryTruncationDetected cuts valid cipher files at every block
+// boundary (header-only included): the result must never read as a shorter
+// valid file.
+func TestBlockBoundaryTruncationDetected(t *testing.T) {
+	m := testMaster(t)
+	for _, size := range []int{tBlock, 3 * tBlock, 3*tBlock + 500} {
+		f := newFile(t)
+		c := openContent(t, f, m)
+		mustWrite(t, c, randBytes(t, size), 0)
+		raw := rawBytes(t, f)
+		blocks := (size + tBlock - 1) / tBlock
+		for k := 0; k < blocks; k++ {
+			failsToRead(t, m, raw[:HeaderLen+k*tCBlock], fmt.Sprintf("size %d cut at block %d", size, k))
+		}
+		// Same through the live Content after an external cut.
+		if err := f.Truncate(HeaderLen + int64(blocks-1)*tCBlock); err != nil {
+			t.Fatal(err)
+		}
+		if blocks == 1 {
+			if _, err := c.Size(); err == nil {
+				t.Fatalf("size %d: header-only file accepted", size)
+			}
+			continue
+		}
+		n, err := c.ReadAt(make([]byte, size), 0)
+		if !errors.Is(err, cascade.ErrAuth) || errors.Is(err, io.EOF) {
+			t.Fatalf("size %d: ReadAt after external cut = %d, %v; want ErrAuth", size, n, err)
+		}
+	}
+}
+
+// TestAppendThenCutBackFails grows a file in each possible way, then cuts
+// the cipher file back to its old length: the old last block must no longer
+// be accepted as final.
+func TestAppendThenCutBackFails(t *testing.T) {
+	m := testMaster(t)
+	cases := []struct {
+		name string
+		base int
+		grow func(t *testing.T, c *Content)
+	}{
+		{"append at boundary", tBlock, func(t *testing.T, c *Content) { mustWrite(t, c, randBytes(t, 100), tBlock) }},
+		{"append 2 blocks at boundary", 2 * tBlock, func(t *testing.T, c *Content) { mustWrite(t, c, randBytes(t, 2*tBlock), 2*tBlock) }},
+		{"write past EOF", 2 * tBlock, func(t *testing.T, c *Content) { mustWrite(t, c, []byte("x"), 20000) }},
+		{"truncate grow", tBlock, func(t *testing.T, c *Content) { mustTruncate(t, c, 10000) }},
+		{"extend partial block", 5000, func(t *testing.T, c *Content) { mustWrite(t, c, randBytes(t, 5000), 5000) }},
+	}
+	for _, tc := range cases {
+		f := newFile(t)
+		c := openContent(t, f, m)
+		mustWrite(t, c, randBytes(t, tc.base), 0)
+		old := rawSize(t, f)
+		tc.grow(t, c)
+		raw := rawBytes(t, f)
+		if int64(len(raw)) <= old {
+			t.Fatalf("%s: file did not grow", tc.name)
+		}
+		failsToRead(t, m, raw[:old], tc.name)
+	}
+}
+
+// TestShrinkToBoundaryThenRead: a shrink to a block boundary re-seals the new
+// last block as final, so the file reads back (and can grow again).
+func TestShrinkToBoundaryThenRead(t *testing.T) {
+	f := newFile(t)
+	m := testMaster(t)
+	c := openContent(t, f, m)
+	data := randBytes(t, 3*tBlock+500)
+	mustWrite(t, c, data, 0)
+
+	for _, n := range []int{3 * tBlock, 2 * tBlock, tBlock} {
+		mustTruncate(t, c, int64(n))
+		checkContent(t, f, c, data[:n])
+		if got := readAll(t, openContent(t, reopenFile(t, f), m)); !bytes.Equal(got, data[:n]) {
+			t.Fatalf("reopened after Truncate(%d): differs at %d", n, firstDiff(got, data[:n]))
+		}
+	}
+	mustWrite(t, c, data[tBlock:2*tBlock], tBlock) // grow again from the boundary
+	checkContent(t, f, c, data[:2*tBlock])
+}
+
+// TestShortCipherReadIsNotEOF: if the cipher file is shorter than its Stat
+// size implied (changed underneath us), a block read must fail with an
+// authentication error, not something a caller could take for io.EOF.
+func TestShortCipherReadIsNotEOF(t *testing.T) {
+	f := newFile(t)
+	c := openContent(t, f, testMaster(t))
+	mustWrite(t, c, randBytes(t, 100), 0)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// Ask for a full 4096-byte block where only 100 bytes exist.
+	_, err := c.readBlock(0, tBlock)
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("short block read err = %v; must be non-nil and not EOF", err)
+	}
+	if !errors.Is(err, cascade.ErrAuth) {
+		t.Fatalf("short block read err = %v; want ErrAuth", err)
 	}
 }
 

@@ -10,7 +10,12 @@
 //     once per key. Output: custom(xchacha(gcm(p))).
 //   - Block (live mode): a random 24-byte nonce N is drawn per write and
 //     stored in front, outside the custom layer. Output:
-//     N[24] || custom(xchacha(gcm(p))).
+//     N[24] || custom(xchacha(gcm(p))). The final flag marks the last block
+//     of a file, so cutting a file at a block boundary is detected.
+//
+// AAD: chunk fileID[32] || idx[8 BE] || final[1] (41 bytes); block
+// fileID[32] || idx[8 BE] || final[1] || 'B' (42 bytes, the trailing 'B'
+// separates the two domains).
 //
 // Every failure while opening returns an error satisfying
 // errors.Is(err, ErrAuth). Neither Seal nor Open modifies its input slice.
@@ -70,18 +75,20 @@ func New(master *[32]byte, fileID *[32]byte) (*Cipher, error) {
 	return &Cipher{fileID: *fileID, gcm: g, xcc: x, cus: custom.New(kx)}, nil
 }
 
-func (c *Cipher) aad(idx uint64, final *bool) []byte {
-	a := make([]byte, 0, 41)
+// chunkAAD is fileID || idx[8 BE] || final[1] (41 bytes).
+func (c *Cipher) chunkAAD(idx uint64, final bool) []byte {
+	a := make([]byte, 0, 42)
 	a = append(a, c.fileID[:]...)
 	a = binary.BigEndian.AppendUint64(a, idx)
-	if final != nil {
-		if *final {
-			a = append(a, 1)
-		} else {
-			a = append(a, 0)
-		}
+	if final {
+		return append(a, 1)
 	}
-	return a
+	return append(a, 0)
+}
+
+// blockAAD is fileID || idx[8 BE] || final[1] || 'B' (42 bytes).
+func (c *Cipher) blockAAD(idx uint64, final bool) []byte {
+	return append(c.chunkAAD(idx, final), 'B')
 }
 
 func chunkNonce(idx uint64, final bool, size int) []byte {
@@ -100,7 +107,7 @@ func (c *Cipher) SealChunk(idx uint64, final bool, rounds int, p []byte) []byte 
 	if rounds < custom.MinRounds || rounds > custom.MaxRounds {
 		panic(fmt.Sprintf("cascade: rounds %d outside [%d, %d]", rounds, custom.MinRounds, custom.MaxRounds))
 	}
-	aad := c.aad(idx, &final)
+	aad := c.chunkAAD(idx, final)
 	in := c.gcm.Seal(nil, chunkNonce(idx, final, c.gcm.NonceSize()), p, aad)
 	mid := c.xcc.Seal(nil, chunkNonce(idx, final, c.xcc.NonceSize()), in, aad)
 	return c.cus.Seal(idx, rounds, mid)
@@ -115,7 +122,7 @@ func (c *Cipher) OpenChunk(idx uint64, final bool, ct []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrAuth, err)
 	}
-	aad := c.aad(idx, &final)
+	aad := c.chunkAAD(idx, final)
 	in, err := c.xcc.Open(nil, chunkNonce(idx, final, c.xcc.NonceSize()), mid, aad)
 	if err != nil {
 		return nil, ErrAuth
@@ -128,10 +135,10 @@ func (c *Cipher) OpenChunk(idx uint64, final bool, ct []byte) ([]byte, error) {
 }
 
 // SealBlock encrypts one live block under a fresh random nonce, which is
-// stored first in the output. It returns an error (rather than panicking) if
-// rounds lies outside [custom.MinRounds, custom.MaxRounds] or the random
-// source fails.
-func (c *Cipher) SealBlock(idx uint64, rounds int, p []byte) ([]byte, error) {
+// stored first in the output. final must be true exactly for the last block
+// of the file. It returns an error (rather than panicking) if rounds lies
+// outside [custom.MinRounds, custom.MaxRounds] or the random source fails.
+func (c *Cipher) SealBlock(idx uint64, final bool, rounds int, p []byte) ([]byte, error) {
 	if rounds < custom.MinRounds || rounds > custom.MaxRounds {
 		return nil, fmt.Errorf("cascade: rounds %d outside [%d, %d]", rounds, custom.MinRounds, custom.MaxRounds)
 	}
@@ -139,7 +146,7 @@ func (c *Cipher) SealBlock(idx uint64, rounds int, p []byte) ([]byte, error) {
 	if _, err := rand.Read(n[:]); err != nil {
 		return nil, fmt.Errorf("cascade: random nonce: %w", err)
 	}
-	aad := c.aad(idx, nil)
+	aad := c.blockAAD(idx, final)
 	in := c.gcm.Seal(nil, n[:c.gcm.NonceSize()], p, aad)
 	mid := c.xcc.Seal(nil, n[:], in, aad)
 	body := c.cus.Seal(idx, rounds, mid)
@@ -148,8 +155,9 @@ func (c *Cipher) SealBlock(idx uint64, rounds int, p []byte) ([]byte, error) {
 	return append(out, body...), nil
 }
 
-// OpenBlock reverses SealBlock. All failures satisfy errors.Is(err, ErrAuth).
-func (c *Cipher) OpenBlock(idx uint64, ct []byte) ([]byte, error) {
+// OpenBlock reverses SealBlock; idx and final must match the seal. All
+// failures satisfy errors.Is(err, ErrAuth).
+func (c *Cipher) OpenBlock(idx uint64, final bool, ct []byte) ([]byte, error) {
 	if len(ct) < BlockOverhead {
 		return nil, fmt.Errorf("%w: block too short", ErrAuth)
 	}
@@ -158,7 +166,7 @@ func (c *Cipher) OpenBlock(idx uint64, ct []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrAuth, err)
 	}
-	aad := c.aad(idx, nil)
+	aad := c.blockAAD(idx, final)
 	in, err := c.xcc.Open(nil, n, mid, aad)
 	if err != nil {
 		return nil, ErrAuth

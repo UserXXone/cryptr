@@ -30,7 +30,7 @@ func TestOverheadConstants(t *testing.T) {
 	if got := len(c.SealChunk(0, false, 16, nil)); got != ChunkOverhead {
 		t.Fatalf("chunk overhead %d != %d", got, ChunkOverhead)
 	}
-	b, err := c.SealBlock(0, 8, nil)
+	b, err := c.SealBlock(0, false, 8, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,20 +75,56 @@ func TestBlockRoundTrip(t *testing.T) {
 	for _, n := range []int{0, 1, 4096, 65536} {
 		p := make([]byte, n)
 		rand.Read(p)
-		ct, err := c.SealBlock(3, 12, p)
+		for _, final := range []bool{false, true} {
+			ct, err := c.SealBlock(3, final, 12, p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(ct) != n+BlockOverhead {
+				t.Fatalf("len %d", len(ct))
+			}
+			ctCopy := append([]byte(nil), ct...)
+			got, err := c.OpenBlock(3, final, ct)
+			if err != nil || !bytes.Equal(got, p) {
+				t.Fatalf("n=%d final=%v err=%v", n, final, err)
+			}
+			if !bytes.Equal(ct, ctCopy) {
+				t.Fatal("input mutated")
+			}
+		}
+	}
+}
+
+func TestBlockWrongFinal(t *testing.T) {
+	c, _, _ := newCipher(t)
+	for _, final := range []bool{false, true} {
+		ct, err := c.SealBlock(4, final, 8, []byte("data"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(ct) != n+BlockOverhead {
-			t.Fatalf("len %d", len(ct))
+		if _, err := c.OpenBlock(4, !final, ct); !errors.Is(err, ErrAuth) {
+			t.Fatalf("sealed final=%v, opened final=%v: got %v", final, !final, err)
 		}
-		ctCopy := append([]byte(nil), ct...)
-		got, err := c.OpenBlock(3, ct)
-		if err != nil || !bytes.Equal(got, p) {
-			t.Fatalf("n=%d err=%v", n, err)
+	}
+}
+
+// TestAADLayout pins the on-disk AAD formats: chunk fileID||idx||final (41
+// bytes), block fileID||idx||final||'B' (42 bytes).
+func TestAADLayout(t *testing.T) {
+	c, _, f := newCipher(t)
+	idx := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	for _, final := range []bool{false, true} {
+		fb := byte(0)
+		if final {
+			fb = 1
 		}
-		if !bytes.Equal(ct, ctCopy) {
-			t.Fatal("input mutated")
+		wantChunk := append(append(append([]byte{}, f[:]...), idx...), fb)
+		if got := c.chunkAAD(0x0102030405060708, final); !bytes.Equal(got, wantChunk) {
+			t.Fatalf("chunk AAD final=%v = %x, want %x", final, got, wantChunk)
+		}
+		wantBlock := append(append([]byte{}, wantChunk...), 'B')
+		if got := c.blockAAD(0x0102030405060708, final); !bytes.Equal(got, wantBlock) {
+			t.Fatalf("block AAD final=%v = %x, want %x", final, got, wantBlock)
 		}
 	}
 }
@@ -136,8 +172,8 @@ func TestWrongMasterKey(t *testing.T) {
 
 func TestBlockWrongIndex(t *testing.T) {
 	c, _, _ := newCipher(t)
-	ct, _ := c.SealBlock(1, 8, []byte("data"))
-	if _, err := c.OpenBlock(2, ct); !errors.Is(err, ErrAuth) {
+	ct, _ := c.SealBlock(1, false, 8, []byte("data"))
+	if _, err := c.OpenBlock(2, false, ct); !errors.Is(err, ErrAuth) {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -150,7 +186,7 @@ func TestShortInput(t *testing.T) {
 		}
 	}
 	for n := 0; n < BlockOverhead; n++ {
-		if _, err := c.OpenBlock(0, make([]byte, n)); !errors.Is(err, ErrAuth) {
+		if _, err := c.OpenBlock(0, false, make([]byte, n)); !errors.Is(err, ErrAuth) {
 			t.Fatalf("block n=%d got %v", n, err)
 		}
 	}
@@ -161,7 +197,7 @@ func TestEveryBitFlipFails(t *testing.T) {
 	p := make([]byte, 64)
 	rand.Read(p)
 	chunk := c.SealChunk(5, true, 16, p)
-	block, _ := c.SealBlock(5, 16, p)
+	block, _ := c.SealBlock(5, true, 16, p)
 	for i := range chunk {
 		for b := 0; b < 8; b++ {
 			chunk[i] ^= 1 << b
@@ -174,7 +210,7 @@ func TestEveryBitFlipFails(t *testing.T) {
 	for i := range block {
 		for b := 0; b < 8; b++ {
 			block[i] ^= 1 << b
-			if _, err := c.OpenBlock(5, block); !errors.Is(err, ErrAuth) {
+			if _, err := c.OpenBlock(5, true, block); !errors.Is(err, ErrAuth) {
 				t.Fatalf("block byte %d bit %d: %v", i, b, err)
 			}
 			block[i] ^= 1 << b
@@ -185,13 +221,13 @@ func TestEveryBitFlipFails(t *testing.T) {
 func TestBlockNonceRandom(t *testing.T) {
 	c, _, _ := newCipher(t)
 	p := []byte("same input")
-	a, _ := c.SealBlock(1, 8, p)
-	b, _ := c.SealBlock(1, 8, p)
+	a, _ := c.SealBlock(1, false, 8, p)
+	b, _ := c.SealBlock(1, false, 8, p)
 	if bytes.Equal(a, b) || bytes.Equal(a[:24], b[:24]) {
 		t.Fatal("nonce reused")
 	}
 	for _, ct := range [][]byte{a, b} {
-		if got, err := c.OpenBlock(1, ct); err != nil || !bytes.Equal(got, p) {
+		if got, err := c.OpenBlock(1, false, ct); err != nil || !bytes.Equal(got, p) {
 			t.Fatal(err)
 		}
 	}
@@ -200,7 +236,7 @@ func TestBlockNonceRandom(t *testing.T) {
 func TestInvalidRounds(t *testing.T) {
 	c, _, _ := newCipher(t)
 	for _, r := range []int{0, 7, 4097} {
-		if _, err := c.SealBlock(0, r, nil); err == nil {
+		if _, err := c.SealBlock(0, false, r, nil); err == nil {
 			t.Fatalf("SealBlock rounds=%d accepted", r)
 		}
 		func() {
