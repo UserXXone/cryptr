@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/UserXXone/cryptr/internal/keys"
 	"github.com/UserXXone/cryptr/internal/stream"
@@ -127,17 +126,15 @@ func findSealed(paths []string, o OpenOptions) ([]string, error) {
 	if err != nil {
 		outInfo = nil // not there yet: cannot be an input
 	}
-	type inode struct{ dev, ino uint64 }
-	seen := map[inode]bool{}
+	seen := map[int64][]fs.FileInfo{} // by size, to compare few files
 	var files []string
 	add := func(p string, info fs.FileInfo) {
-		if st, ok := info.Sys().(*syscall.Stat_t); ok {
-			k := inode{uint64(st.Dev), st.Ino}
-			if seen[k] {
+		for _, prev := range seen[info.Size()] {
+			if os.SameFile(prev, info) {
 				return
 			}
-			seen[k] = true
 		}
+		seen[info.Size()] = append(seen[info.Size()], info)
 		files = append(files, p)
 	}
 	for _, p := range paths {

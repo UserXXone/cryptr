@@ -97,12 +97,7 @@ func writeAtomic(dir string, final string, fill func(io.Writer) error) (err erro
 	}
 	// The file is in place; a failed directory sync cannot be undone by
 	// removing the temp name, so only report it.
-	d, derr := os.Open(dir)
-	if derr != nil {
-		return fmt.Errorf("sync dir: %w", derr)
-	}
-	defer d.Close()
-	if serr := d.Sync(); serr != nil {
+	if serr := syncDir(dir); serr != nil {
 		return fmt.Errorf("sync dir: %w", serr)
 	}
 	return nil

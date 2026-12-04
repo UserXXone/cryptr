@@ -1,3 +1,5 @@
+//go:build linux && !cgofuse
+
 package livefs
 
 // This file holds the open state of regular files. Every inode keeps at most

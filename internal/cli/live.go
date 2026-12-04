@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"os/signal"
 	"strings"
 	"syscall"
@@ -123,28 +122,4 @@ func runMount(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 			}
 		}
 	}
-}
-
-func runUmount(args []string, stderr io.Writer) error {
-	fs := newFlagSet("umount", stderr)
-	if err := parse(fs, args); err != nil {
-		return err
-	}
-	if fs.NArg() != 1 {
-		return usagef("umount: expected exactly one MOUNTPOINT")
-	}
-	mnt := fs.Arg(0)
-	for _, bin := range []string{"fusermount3", "fusermount"} {
-		path, err := exec.LookPath(bin)
-		if err != nil {
-			continue
-		}
-		cmd := exec.Command(path, "-u", mnt)
-		cmd.Stdout, cmd.Stderr = stderr, stderr
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("%s -u %s: %v", bin, mnt, err)
-		}
-		return nil
-	}
-	return errors.New("cannot unmount: neither fusermount3 nor fusermount is installed")
 }

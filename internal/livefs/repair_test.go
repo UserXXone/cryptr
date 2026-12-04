@@ -227,7 +227,7 @@ func TestRepair(t *testing.T) {
 
 func TestRepairRefusesMountedFolder(t *testing.T) {
 	r := newRepairVol(t)
-	lock, err := lockFolder(r.dir)
+	lock, err := lockFolder(r.dir, NewNames(r.m).DirIVName())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -45,11 +45,11 @@ type RepairReport struct {
 // holds nothing recoverable and is emptied. Damage Repair cannot fix means
 // the data needs restoring from a backup.
 func Repair(cipherDir string, master *[32]byte, o RepairOptions) (RepairReport, error) {
-	v, err := openVolume(cipherDir, master)
+	v, err := openCore(cipherDir, master)
 	if err != nil {
 		return RepairReport{}, err
 	}
-	lock, err := lockFolder(v.cipherDir)
+	lock, err := lockFolder(v.cipherDir, v.names.DirIVName())
 	if errors.Is(err, errInUse) {
 		return RepairReport{}, fmt.Errorf("%s %v: unmount it first", cipherDir, err)
 	}
@@ -68,13 +68,12 @@ func Repair(cipherDir string, master *[32]byte, o RepairOptions) (RepairReport, 
 		o.Backup = b
 	}
 	r := &repairer{v: v, o: o}
-	iv := v.ivs[v.rootIno]
-	err = r.walk(v.cipherDir, "", iv)
+	err = r.walk(v.cipherDir, "", v.rootIV)
 	return r.rep, err
 }
 
 type repairer struct {
-	v   *volume
+	v   *volCore
 	o   RepairOptions
 	rep RepairReport
 }

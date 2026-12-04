@@ -15,8 +15,8 @@ var errInUse = errors.New("is in use by another cryptr (mounted, or being repair
 
 // lockFolder takes a non-blocking exclusive flock on the cipher directory,
 // held until the returned file is closed. It lives only in the kernel, so
-// nothing is left on disk.
-func lockFolder(dir string) (*os.File, error) {
+// nothing is left on disk. ivName (the root dir IV file) is not needed here.
+func lockFolder(dir, ivName string) (*os.File, error) {
 	lock, err := os.Open(dir)
 	if err != nil {
 		return nil, err
