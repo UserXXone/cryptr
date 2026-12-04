@@ -998,3 +998,27 @@ func TestConcurrentWriters(t *testing.T) {
 		}
 	})
 }
+
+// TestLargeBatches: writes and reads spanning several batches of maxBatch
+// blocks (grow from empty, overwrite inside, a gap far past the end) give
+// back exactly what was written.
+func TestLargeBatches(t *testing.T) {
+	m := testMaster(t)
+	f := newFile(t)
+	c := openContent(t, f, m)
+	big := randBytes(t, 3*maxBatch*blockSize+777)
+	mustWrite(t, c, big, 0)
+	mid := randBytes(t, maxBatch*blockSize+5000)
+	mustWrite(t, c, mid, 3000)
+	want := append([]byte(nil), big...)
+	copy(want[3000:], mid)
+	gapAt := int64(len(want)) + 2*maxBatch*blockSize + 123
+	tail := randBytes(t, 999)
+	mustWrite(t, c, tail, gapAt)
+	want = append(want, make([]byte, gapAt-int64(len(want)))...)
+	want = append(want, tail...)
+	checkContent(t, f, c, want)
+	if got := readAll(t, openContent(t, reopenFile(t, f), m)); !bytes.Equal(got, want) {
+		t.Fatal("reopened content differs")
+	}
+}

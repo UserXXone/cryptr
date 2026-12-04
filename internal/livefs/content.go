@@ -29,6 +29,7 @@ import (
 
 	"github.com/UserXXone/cryptr/internal/cascade"
 	"github.com/UserXXone/cryptr/internal/custom"
+	"github.com/UserXXone/cryptr/internal/par"
 )
 
 // HeaderLen is the size of the random fileID at the start of a cipher file.
@@ -41,6 +42,10 @@ const (
 	// offset computed for it) fits in an int64.
 	maxPlainSize = (math.MaxInt64 - HeaderLen) / cipherBlockSize * blockSize
 )
+
+// maxBatch is the most blocks read or written in one system call (1 MiB of
+// plaintext). The blocks of a batch are sealed or opened in parallel.
+const maxBatch = 256
 
 // zeroBlock is the plaintext of a gap block. Read-only.
 var zeroBlock [blockSize]byte
@@ -201,16 +206,50 @@ func (c *Content) abandonHeader() {
 
 // readBlock decrypts block idx of a file of plaintext size size.
 func (c *Content) readBlock(idx, size int64) ([]byte, error) {
-	n := blockLen(idx, size)
-	ct := make([]byte, n+cascade.BlockOverhead)
-	if err := c.readFull(ct, blockOffset(idx)); err != nil {
-		return nil, fmt.Errorf("livefs: read block %d: %w", idx, err)
+	pts, err := c.readBlocks(idx, 1, size)
+	if err != nil {
+		return nil, err
 	}
+	return pts[0], nil
+}
+
+// readBlocks decrypts the n blocks from first on of a file of plaintext size
+// size, with one read and in parallel. If a block fails to open, the blocks
+// before it are returned with the error.
+func (c *Content) readBlocks(first, n, size int64) ([][]byte, error) {
+	last := first + n - 1
+	lo, hi := blockOffset(first), blockOffset(last)+blockLen(last, size)+cascade.BlockOverhead
+	ct := make([]byte, hi-lo)
+	if err := c.readFull(ct, lo); err != nil {
+		if n == 1 {
+			return nil, fmt.Errorf("livefs: read block %d: %w", first, err)
+		}
+		return nil, fmt.Errorf("livefs: read blocks %d..%d: %w", first, last, err)
+	}
+	pts := make([][]byte, n)
+	errs := make([]error, n)
+	par.Do(int(n), func(j int) error {
+		idx := first + int64(j)
+		o := int64(j) * cipherBlockSize
+		pts[j], errs[j] = c.openBlock(idx, size, ct[o:o+blockLen(idx, size)+cascade.BlockOverhead])
+		return nil
+	})
+	for j, err := range errs {
+		if err != nil {
+			return pts[:j], err
+		}
+	}
+	return pts, nil
+}
+
+// openBlock decrypts ct, the cipher bytes of block idx of a file of
+// plaintext size size.
+func (c *Content) openBlock(idx, size int64, ct []byte) ([]byte, error) {
 	p, err := c.ciph.OpenBlock(uint64(idx), idx == lastBlock(size), ct)
 	if err != nil {
 		return nil, fmt.Errorf("livefs: block %d: %w", idx, err)
 	}
-	if int64(len(p)) != n {
+	if int64(len(p)) != blockLen(idx, size) {
 		return nil, fmt.Errorf("livefs: block %d: %w: length", idx, cascade.ErrAuth)
 	}
 	return p, nil
@@ -220,23 +259,76 @@ func (c *Content) readBlock(idx, size int64) ([]byte, error) {
 // if non-nil, is a new file's header and is written in the same call, in
 // front of block 0.
 func (c *Content) writeBlock(idx int64, final bool, p, hdr []byte) error {
-	ct, err := c.ciph.SealBlock(uint64(idx), final, custom.RandomRounds(c.roundsMin, c.roundsMax), p)
-	if err != nil {
-		return fmt.Errorf("livefs: seal block %d: %w", idx, err)
+	finalIdx := int64(-1)
+	if final {
+		finalIdx = idx
 	}
-	off := blockOffset(idx)
+	_, err := c.writeBlocks(idx, [][]byte{p}, finalIdx, hdr)
+	return err
+}
+
+// writeBlocks seals bufs[j] as block first+j, in parallel, each under a
+// fresh nonce and round count, with final set for block finalIdx only, and
+// writes them with one write call. hdr, if non-nil, is a new file's header
+// and goes in front of block 0 (first must be 0). Every block but the last
+// must be full. It returns how many blocks were written completely.
+func (c *Content) writeBlocks(first int64, bufs [][]byte, finalIdx int64, hdr []byte) (int, error) {
+	cts := make([][]byte, len(bufs))
+	err := par.Do(len(bufs), func(j int) error {
+		idx := first + int64(j)
+		ct, err := c.ciph.SealBlock(uint64(idx), idx == finalIdx, custom.RandomRounds(c.roundsMin, c.roundsMax), bufs[j])
+		if err != nil {
+			return fmt.Errorf("livefs: seal block %d: %w", idx, err)
+		}
+		cts[j] = ct
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	total := len(hdr)
+	for _, ct := range cts {
+		total += len(ct)
+	}
+	out := append(make([]byte, 0, total), hdr...)
+	for _, ct := range cts {
+		out = append(out, ct...)
+	}
+	off := blockOffset(first)
 	if hdr != nil {
-		ct = append(append(make([]byte, 0, len(hdr)+len(ct)), hdr...), ct...)
 		off = 0
 	}
 	write := c.f.WriteAt
 	if c.writeHook != nil {
 		write = c.writeHook
 	}
-	if _, err := write(ct, off); err != nil {
-		return fmt.Errorf("livefs: write block %d: %w", idx, err)
+	if w, err := write(out, off); err != nil {
+		done, rem := 0, w-len(hdr)
+		for _, ct := range cts {
+			if rem < len(ct) {
+				break
+			}
+			rem -= len(ct)
+			done++
+		}
+		if len(bufs) == 1 {
+			return done, fmt.Errorf("livefs: write block %d: %w", first, err)
+		}
+		return done, fmt.Errorf("livefs: write blocks %d..%d: %w", first, first+int64(len(bufs))-1, err)
 	}
-	return nil
+	return len(bufs), nil
+}
+
+// blocksAfter is blockAfter for the n blocks from first on, in parallel.
+// carried[j] is how many bytes of p block first+j carries.
+func (c *Content) blocksAfter(first, n int64, p []byte, off, size int64) (bufs [][]byte, carried []int, err error) {
+	bufs, carried = make([][]byte, n), make([]int, n)
+	err = par.Do(int(n), func(j int) error {
+		var err error
+		bufs[j], carried[j], err = c.blockAfter(first+int64(j), p, off, size, nil)
+		return err
+	})
+	return bufs, carried, err
 }
 
 // blockAfter returns the plaintext block idx holds once p is written at off
@@ -286,15 +378,20 @@ func (c *Content) writeRange(hdr, p []byte, off, size int64) (int, error) {
 		return c.grow(hdr, p, off, size)
 	}
 	n := 0
-	for idx := off / blockSize; idx <= lastBlock(end); idx++ {
-		buf, k, err := c.blockAfter(idx, p, off, size, nil)
+	last := lastBlock(end)
+	for b := off / blockSize; b <= last; b += maxBatch {
+		k := min(maxBatch, last-b+1)
+		bufs, carried, err := c.blocksAfter(b, k, p, off, size)
 		if err != nil {
 			return n, err
 		}
-		if err := c.writeBlock(idx, idx == lastBlock(size), buf, nil); err != nil {
+		done, err := c.writeBlocks(b, bufs, lastBlock(size), nil)
+		for _, cr := range carried[:done] {
+			n += cr
+		}
+		if err != nil {
 			return n, err
 		}
-		n += k
 	}
 	return n, nil
 }
@@ -302,8 +399,8 @@ func (c *Content) writeRange(hdr, p []byte, off, size int64) (int, error) {
 // grow is writeRange for a write that ends past the current size. The old
 // last block must become non-final (or longer), and until that happens the
 // file on disk still reads as its old self. So the blocks past the old end
-// (gap blocks one at a time) are written first, then the old blocks p
-// overwrites, and the old last block last of all. If any step fails, the
+// are written first, then the old blocks p overwrites, and the old last
+// block last of all, maxBatch blocks at a time. If any step fails, the
 // file is cut back to its old size and the old last block, if it was
 // touched, re-sealed as final from its kept plaintext (best effort); the
 // error is returned with 0 bytes written.
@@ -324,25 +421,27 @@ func (c *Content) grow(hdr, p []byte, off, size int64) (int, error) {
 	}
 	touched := false // the old last block has been (partly) overwritten
 	err := func() error {
-		for idx := oldLast + 1; idx <= newLast; idx++ {
-			buf, _, err := c.blockAfter(idx, p, off, size, nil)
+		for b := oldLast + 1; b <= newLast; b += maxBatch {
+			k := min(maxBatch, newLast-b+1)
+			bufs, _, err := c.blocksAfter(b, k, p, off, size)
 			if err != nil {
 				return err
 			}
 			var h []byte
-			if idx == 0 {
+			if b == 0 {
 				h = hdr
 			}
-			if err := c.writeBlock(idx, idx == newLast, buf, h); err != nil {
+			if _, err := c.writeBlocks(b, bufs, newLast, h); err != nil {
 				return err
 			}
 		}
-		for idx := max(0, min(off/blockSize, oldLast)); idx < oldLast; idx++ {
-			buf, _, err := c.blockAfter(idx, p, off, size, nil)
+		for b := max(0, min(off/blockSize, oldLast)); b < oldLast; b += maxBatch {
+			k := min(maxBatch, oldLast-b)
+			bufs, _, err := c.blocksAfter(b, k, p, off, size)
 			if err != nil {
 				return err
 			}
-			if err := c.writeBlock(idx, false, buf, nil); err != nil {
+			if _, err := c.writeBlocks(b, bufs, -1, nil); err != nil {
 				return err
 			}
 		}
@@ -384,15 +483,18 @@ func (c *Content) ReadAt(p []byte, off int64) (int, error) {
 	}
 	end := off + min(int64(len(p)), size-off)
 	n := 0
-	for idx := off / blockSize; idx*blockSize < end; idx++ {
-		bStart := idx * blockSize
-		b, err := c.readBlock(idx, size)
+	last := (end - 1) / blockSize
+	for b := off / blockSize; b <= last; b += maxBatch {
+		pts, err := c.readBlocks(b, min(maxBatch, last-b+1), size)
+		for j, pt := range pts {
+			bStart := (b + int64(j)) * blockSize
+			lo := max(off, bStart) - bStart
+			hi := min(end, bStart+blockSize) - bStart
+			n += copy(p[n:], pt[lo:hi])
+		}
 		if err != nil {
 			return n, err
 		}
-		lo := max(off, bStart) - bStart
-		hi := min(end, bStart+blockSize) - bStart
-		n += copy(p[n:], b[lo:hi])
 	}
 	if n < len(p) {
 		return n, io.EOF

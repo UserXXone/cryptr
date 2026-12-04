@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"crypto/rand"
+
 	"github.com/UserXXone/cryptr/internal/cascade"
 	"github.com/UserXXone/cryptr/internal/custom"
+	"github.com/UserXXone/cryptr/internal/par"
 )
 
 // Meta is the file metadata stored in the inner header.
@@ -86,7 +88,8 @@ func (zeroReader) Read(p []byte) (int, error) {
 }
 
 // Seal writes the sealed stream for meta/src to dst, padded to padTo bytes of
-// inner plaintext. Memory use is a couple of chunks.
+// inner plaintext. Chunks are sealed par.Workers() at a time, in parallel;
+// memory use is about two chunks per worker.
 func Seal(dst io.Writer, master *[32]byte, meta Meta, src io.Reader, padTo int64, s custom.Strength) error {
 	if len(meta.Name) > 65535 {
 		return errors.New("stream: name too long")
@@ -113,8 +116,8 @@ func Seal(dst io.Writer, master *[32]byte, meta Meta, src io.Reader, padTo int64
 	if err != nil {
 		return err
 	}
-	min, max := s.BackupRange()
-	rounds := custom.RandomRounds(min, max)
+	lo, hi := s.BackupRange()
+	rounds := custom.RandomRounds(lo, hi)
 
 	if _, err := dst.Write(fileID[:]); err != nil {
 		return err
@@ -130,21 +133,35 @@ func Seal(dst io.Writer, master *[32]byte, meta Meta, src io.Reader, padTo int64
 	if nChunks == 0 {
 		nChunks = 1
 	}
-	buf := make([]byte, ChunkSize)
-	for i := int64(0); i < nChunks; i++ {
-		n := padTo - i*ChunkSize
-		if n > ChunkSize {
-			n = ChunkSize
-		}
-		if _, err := io.ReadFull(inner, buf[:n]); err != nil {
-			if err == io.EOF {
-				err = io.ErrUnexpectedEOF
+	w := int64(par.Workers())
+	bufs := make([][]byte, w)
+	for j := range bufs {
+		bufs[j] = make([]byte, ChunkSize)
+	}
+	cts := make([][]byte, w)
+	for first := int64(0); first < nChunks; first += w {
+		k := min(w, nChunks-first)
+		for j := range k {
+			i := first + j
+			n := min(ChunkSize, padTo-i*ChunkSize)
+			if _, err := io.ReadFull(inner, bufs[j][:n]); err != nil {
+				if err == io.EOF {
+					err = io.ErrUnexpectedEOF
+				}
+				return err
 			}
-			return err
+			bufs[j] = bufs[j][:n]
 		}
-		ct := c.SealChunk(uint64(i), i == nChunks-1, rounds, buf[:n])
-		if _, err := dst.Write(ct); err != nil {
-			return err
+		par.Do(int(k), func(j int) error {
+			i := first + int64(j)
+			cts[j] = c.SealChunk(uint64(i), i == nChunks-1, rounds, bufs[j])
+			return nil
+		})
+		for j := range k {
+			if _, err := dst.Write(cts[j]); err != nil {
+				return err
+			}
+			bufs[j] = bufs[j][:cap(bufs[j])]
 		}
 	}
 	// With no padding the content reader is never read past its last byte.
@@ -167,63 +184,75 @@ func (r *sliceReader) Read(p []byte) (int, error) {
 }
 
 // plainReader yields the decrypted plaintext stream, authenticating each chunk
-// and returning io.EOF only after the final chunk verified.
+// and returning io.EOF only after the final chunk verified. It opens chunks in
+// batches, in parallel; the first batch is one chunk (enough for the header),
+// later ones grow to par.Workers().
 type plainReader struct {
 	src     io.Reader
 	c       *cascade.Cipher
-	cur     []byte // raw chunk awaiting classification
-	nxt     []byte // lookahead buffer
-	curLen  int
+	carry   []byte // raw chunk read ahead and not opened yet (nil: none)
 	idx     uint64
-	plain   []byte
-	off     int
+	batch   int      // chunks to open in the next load
+	pts     [][]byte // opened chunks not fully returned yet
+	off     int      // read offset in pts[0]
 	done    bool
 	err     error
 	started bool
 }
 
-func (r *plainReader) readRaw(buf []byte) (int, error) {
+func (r *plainReader) readRaw() ([]byte, error) {
+	buf := make([]byte, rawChunk)
 	n, err := io.ReadFull(r.src, buf)
 	if err == io.ErrUnexpectedEOF || err == io.EOF {
 		err = nil
 	}
-	return n, err
+	return buf[:n], err
 }
 
+// load opens the next batch of chunks. A chunk is final when it is shorter
+// than a full chunk or nothing follows it.
 func (r *plainReader) load() error {
 	if !r.started {
 		r.started = true
-		n, err := r.readRaw(r.cur)
+		first, err := r.readRaw()
 		if err != nil {
 			return err
 		}
-		if n == 0 {
+		if len(first) == 0 {
 			return fmt.Errorf("%w: no chunks", ErrFormat)
 		}
-		r.curLen = n
+		r.carry, r.batch = first, 1
 	}
-	var nn int
-	final := true
-	if r.curLen == rawChunk {
-		var err error
-		nn, err = r.readRaw(r.nxt)
-		if err != nil {
-			return err
+	var raws [][]byte
+	var finals []bool
+	for len(raws) < r.batch && r.carry != nil {
+		cur := r.carry
+		r.carry = nil
+		final := true
+		if len(cur) == rawChunk {
+			next, err := r.readRaw()
+			if err != nil {
+				return err
+			}
+			if len(next) > 0 {
+				final, r.carry = false, next
+			}
 		}
-		final = nn == 0
+		raws, finals = append(raws, cur), append(finals, final)
 	}
-	pt, err := r.c.OpenChunk(r.idx, final, r.cur[:r.curLen])
+	pts := make([][]byte, len(raws))
+	err := par.Do(len(raws), func(j int) error {
+		var err error
+		pts[j], err = r.c.OpenChunk(r.idx+uint64(j), finals[j], raws[j])
+		return err
+	})
 	if err != nil {
 		return err
 	}
-	r.idx++
-	r.plain, r.off = pt, 0
-	if final {
-		r.done = true
-	} else {
-		r.cur, r.nxt = r.nxt, r.cur
-		r.curLen = nn
-	}
+	r.idx += uint64(len(raws))
+	r.pts, r.off = pts, 0
+	r.done = finals[len(finals)-1]
+	r.batch = min(2*r.batch, par.Workers())
 	return nil
 }
 
@@ -231,7 +260,11 @@ func (r *plainReader) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	for r.off >= len(r.plain) {
+	for len(r.pts) == 0 || r.off >= len(r.pts[0]) {
+		if len(r.pts) > 0 {
+			r.pts, r.off = r.pts[1:], 0
+			continue
+		}
 		if r.err != nil {
 			return 0, r.err
 		}
@@ -244,7 +277,7 @@ func (r *plainReader) Read(p []byte) (int, error) {
 			return 0, err
 		}
 	}
-	n := copy(p, r.plain[r.off:])
+	n := copy(p, r.pts[0][r.off:])
 	r.off += n
 	return n, nil
 }
@@ -296,7 +329,7 @@ func Open(src io.Reader, master *[32]byte) (Meta, io.Reader, error) {
 	if err != nil {
 		return Meta{}, nil, err
 	}
-	pr := &plainReader{src: src, c: c, cur: make([]byte, rawChunk), nxt: make([]byte, rawChunk)}
+	pr := &plainReader{src: src, c: c}
 	var h [fixedHeader]byte
 	if _, err := io.ReadFull(pr, h[:]); err != nil {
 		if err == io.EOF || err == io.ErrUnexpectedEOF {

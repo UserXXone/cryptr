@@ -184,3 +184,39 @@ func TestLongSourceNoPadding(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestManyChunksBatches: chunks are opened in parallel batches; with a dozen
+// chunks every batch shape is hit. The stream must round-trip, and cutting at
+// any chunk boundary, dropping a middle chunk or swapping the last two must
+// fail.
+func TestManyChunksBatches(t *testing.T) {
+	m := key(9)
+	data := content(12*ChunkSize - 100)
+	ct := seal(t, m, data, int64(len(data))+200)
+	nChunks := (len(ct) - 32 + rawChunk - 1) / rawChunk
+	if nChunks < 12 {
+		t.Fatalf("nChunks = %d", nChunks)
+	}
+	_, r, err := Open(bytes.NewReader(ct), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(iotest.OneByteReader(r))
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("round trip: %v", err)
+	}
+	for k := 1; k < nChunks; k++ {
+		if err := readAll(ct[:32+k*rawChunk], m); err == nil {
+			t.Fatalf("cut after %d chunks: no error", k)
+		}
+	}
+	drop := append(append([]byte(nil), ct[:32+5*rawChunk]...), ct[32+6*rawChunk:]...)
+	if err := readAll(drop, m); err == nil {
+		t.Fatal("dropped chunk 5: no error")
+	}
+	last := len(ct) - (len(ct)-32)%rawChunk // start of the short final chunk
+	sw := append(append(append([]byte(nil), ct[:last-rawChunk]...), ct[last:]...), ct[last-rawChunk:last]...)
+	if err := readAll(sw, m); err == nil {
+		t.Fatal("swapped last two chunks: no error")
+	}
+}
