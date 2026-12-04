@@ -23,6 +23,13 @@ Commands:
         Encrypt files into text files in OUTDIR.
   open   -k KEYFILE -o OUTDIR [--force] PATH...
         Decrypt sealed files into OUTDIR.
+  init   -k KEYFILE [--strength fast|medium|ultra] DIR
+        Make DIR (created if missing, must be empty) an encrypted folder.
+  mount  -k KEYFILE [--allow-other] DIR MOUNTPOINT
+        Show the decrypted view of DIR at MOUNTPOINT. Runs in the
+        foreground until Ctrl-C or "cryptr umount".
+  umount MOUNTPOINT
+        Unmount a mounted encrypted folder.
   help  Show this help.
 
 Flags must come before the paths.
@@ -55,6 +62,12 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = runSeal(args[1:], stdin, stdout, stderr)
 	case "open":
 		err = runOpen(args[1:], stdin, stdout, stderr)
+	case "init":
+		err = runInit(args[1:], stdin, stdout, stderr)
+	case "mount":
+		err = runMount(args[1:], stdin, stdout, stderr)
+	case "umount":
+		err = runUmount(args[1:], stderr)
 	default:
 		err = usagef("unknown command %q", args[0])
 	}

@@ -74,7 +74,94 @@ decrypted and the SHA-256 of the result matched the original.
 
 ## Live mode (encrypted folder)
 
-Documented once available.
+Live mode keeps a folder encrypted on disk and shows its decrypted view at a
+mountpoint, through FUSE on Linux. Programs work at the mountpoint as in any
+folder, with random reads and writes, so databases such as MySQL and SQLite
+run on it unchanged. The encrypted folder holds only encrypted names and
+encrypted 4 KiB blocks (raw bytes, not text: 58 bytes of overhead per block).
+
+It needs FUSE 3 (`fusermount3`, package `fuse3` on Debian and Ubuntu).
+
+Set up a folder once. It is created if missing and must be empty; the
+strength (default `fast`) is stored inside it, encrypted, and used for every
+write:
+
+    ./cryptr init -k my.key --strength fast /srv/vault
+
+Mount it. `mount` runs in the foreground until Ctrl-C (or `cryptr umount`),
+so start it under a service manager such as systemd on a server, with the
+password in `--password-file` or `CRYPTR_PASSWORD`:
+
+    mkdir -p /mnt/vault
+    ./cryptr mount -k my.key /srv/vault /mnt/vault
+
+Unmount it from another terminal:
+
+    ./cryptr umount /mnt/vault
+
+A wrong key file or password is reported, and nothing is mounted. Do not
+change the encrypted folder itself while it is mounted.
+
+### MySQL and MariaDB
+
+1. Mount with `--allow-other`, so that the `mysql` user (and root) can use
+   the mount. When `cryptr mount` does not run as root, first add the line
+   `user_allow_other` to `/etc/fuse.conf`. With `--allow-other` the kernel
+   enforces the usual owners and permissions, and when cryptr runs as root,
+   files created through the mount belong to the user who created them.
+
+       ./cryptr mount -k my.key --allow-other /srv/vault /mnt/vault
+
+2. Create the data directory inside the mount and give it to MySQL:
+
+       mkdir /mnt/vault/mysql
+       chown mysql:mysql /mnt/vault/mysql
+       chmod 750 /mnt/vault/mysql
+
+3. Set `datadir = /mnt/vault/mysql` in the `[mysqld]` section of the MySQL
+   configuration, then initialise a new data directory or copy an existing
+   one in while mysqld is stopped. On systems with AppArmor (Ubuntu), allow
+   the new path in mysqld's profile.
+
+4. The mount must be up before mysqld starts, and mysqld must stop before the
+   folder is unmounted. With systemd, run `cryptr mount` as its own service
+   and give the MySQL service `Requires=` and `After=` on it.
+
+### Speed
+
+Measured with `dd` (64 MiB in 1 MiB blocks, then 16 MiB in 4 KiB blocks) on
+a 4-core virtual machine whose disk takes about 1 GB/s directly:
+
+| Strength | Write (1 MiB blocks) | Read (caches dropped) | Write (4 KiB blocks) |
+|----------|----------------------|-----------------------|----------------------|
+| `fast`   | ~22 MB/s             | ~60 MB/s              | ~8 MB/s              |
+| `medium` | ~12 MB/s             | ~32 MB/s              | ~5 MB/s              |
+
+Nearly all of the time goes into encrypting blocks (mostly the custom layer),
+not into FUSE, and one file is encrypted on one CPU core at a time. Every
+write re-encrypts each 4 KiB block it touches, so small writes cost more.
+`ultra` is slower still.
+
+### Limits
+
+- While the folder is mounted, its data is readable: anyone who controls the
+  server (root, or an attacker who has taken over the database) can read it.
+  The encryption protects the folder while it is not mounted: stolen disks,
+  copies and backups of the encrypted folder.
+- Tampered, truncated or swapped blocks read as an I/O error (EIO). Not
+  detected: someone with write access to the encrypted folder can roll back a
+  single 4 KiB block to an older copy of that same block.
+- Writes are not crash-atomic. After a crash or power loss, a block that was
+  being written may be incomplete; it then reads as an I/O error, never as
+  wrong data. Keep backups. A damaged file can always be deleted (and, when
+  mounted without `--allow-other`, also emptied with `truncate -s 0`).
+- Symbolic links, hard links, special files and extended attributes are not
+  supported (the calls fail with "Operation not supported"). Names are at
+  most 175 bytes long.
+- There are no sparse files: growing a file, by writing far past its end or
+  with `truncate -s`, writes encrypted zeros for the whole gap.
+- Visible on disk: the number of files and directories, the tree structure,
+  file sizes, approximate name lengths, timestamps, owners and permissions.
 
 ## Security notes
 
