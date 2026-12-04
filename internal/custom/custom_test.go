@@ -273,3 +273,16 @@ func benchSeal(b *testing.B, size int, rounds ...int) {
 		})
 	}
 }
+
+func TestStrengthValid(t *testing.T) {
+	for _, s := range []Strength{Fast, Medium, Ultra} {
+		if !s.Valid() {
+			t.Errorf("%v.Valid() = false", s)
+		}
+	}
+	for _, s := range []Strength{3, 7, 255} {
+		if s.Valid() {
+			t.Errorf("Strength(%d).Valid() = true", s)
+		}
+	}
+}

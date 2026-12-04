@@ -80,8 +80,11 @@ func (s Strength) LiveRange() (min, max int) {
 	return strengths[s].liveMin, strengths[s].liveMax
 }
 
+// Valid reports whether s is one of Fast, Medium or Ultra.
+func (s Strength) Valid() bool { return int(s) < len(strengths) }
+
 func (s Strength) mustBeValid() {
-	if int(s) >= len(strengths) {
+	if !s.Valid() {
 		panic(fmt.Sprintf("custom: invalid %v", s))
 	}
 }
