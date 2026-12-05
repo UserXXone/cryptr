@@ -1,9 +1,18 @@
 # Cryptr
 
-Cryptr is a command-line tool for Linux that encrypts files with a layered
-cipher cascade: AES-256-GCM, then XChaCha20-Poly1305, then a Cryptr-specific
-custom layer. Sealed output is plain printable text with no fixed signature,
-so it can be stored or sent wherever text is accepted.
+Cryptr is a command-line tool for Linux and Windows that encrypts files with
+a layered cipher cascade: AES-256 (GCM, or XAES-256-GCM in live mode), then
+XChaCha20-Poly1305, then a Cryptr-specific custom layer. It has two modes:
+
+- **Backup mode** (`seal`, `open`): files and folders become plain printable
+  text with no fixed signature, which can be stored or sent wherever text is
+  accepted.
+- **Live mode** (`init`, `mount`): an encrypted folder that programs,
+  databases included, use through a mountpoint while only encrypted data
+  reaches the disk.
+
+This is format version 2. Backups and folders made by format 1 (development
+builds before 0.2) cannot be opened; key files of any version keep working.
 
 ## Build
 
@@ -19,10 +28,27 @@ you like. `-trimpath` keeps the paths of the build machine out of the binary
 and `-s -w` drops debug symbols, which makes it smaller. For ARM servers add
 `GOARCH=arm64`. Live mode additionally needs FUSE 3 on the server (see below).
 
+For Windows, build with `GOOS=windows` the same way: the result is a single
+`cryptr.exe` that needs no C compiler either (live mode needs WinFsp on the
+machine, see [Windows](#windows)).
+
+`scripts/build-release.sh 1.0.0` builds all release binaries into `dist/`
+(Linux and Windows, amd64 and arm64) with the version set, plus `SHA256SUMS`,
+`LICENSE` and the third-party notices.
+
 `cryptr version` prints the version. Release builds set it with
 `-ldflags "-s -w -X github.com/UserXXone/cryptr/internal/cli.Version=1.0.0"`.
-Licenses of the libraries inside the binary are in
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Licenses of the libraries inside the binaries are in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Cryptr itself is
+proprietary software; see [LICENSE](LICENSE).
+
+### Tests
+
+    go test ./...
+    CGO_ENABLED=1 go test -tags cgofuse ./internal/livefs/ ./internal/cli/
+
+The second line runs the same mount tests against the path-based file
+system that Windows uses, on Linux through libfuse (package `libfuse-dev`).
 
 ## WARNING: do not lose your key file or password
 
@@ -57,7 +83,9 @@ Open them again:
     ./cryptr open -k my.key -o restored/ sealed/*
 
 Flags must come before the paths. `open` refuses to overwrite existing files
-unless `--force` is given.
+unless `--force` is given. `open` stops at the first sealed file it cannot
+restore; with `--keep-going` it reports such files, restores all the others
+and then exits with status 1.
 
 `seal` and `open` print one line per file to stderr that names the original
 path next to its random sealed name. Run from cron, these lines end up in log
@@ -102,14 +130,16 @@ is picked at random for each file within the range of its strength, so the
 speed varies from file to file. Any strength opens with the same command, at
 about the same speed as it was sealed.
 
-| Strength | Rounds  | Speed           | Time per GB, average | Time per GB, worst case | Use for                          |
-|----------|---------|-----------------|----------------------|-------------------------|----------------------------------|
-| `fast`   | 16-64   | 5.5-11.8 MB/s   | ~2-5 minutes         | ~5 minutes              | default, everything              |
-| `medium` | 64-256  | 1.2-1.8 MB/s    | ~9-14 minutes        | ~14 minutes             | larger safety margin             |
-| `ultra`  | 16-4096 | ~0.15 MB/s      | ~2 hours             | ~3.5 hours              | only small, very sensitive files |
+| Strength | Rounds  | Speed         | Time per GB, average | Time per GB, worst case | Use for                     |
+|----------|---------|---------------|----------------------|-------------------------|-----------------------------|
+| `fast`   | 16-64   | ~45-80 MB/s   | ~12-20 seconds       | ~25 seconds             | default, everything         |
+| `medium` | 64-256  | ~18-45 MB/s   | ~25-50 seconds       | ~1 minute               | larger safety margin        |
+| `ultra`  | 16-4096 | ~1.5-12 MB/s  | ~6 minutes           | ~11 minutes             | small, very sensitive files |
 
-Measured on one core of a 4-core virtual machine; one file is sealed on one
-core at a time. The rounds of the custom layer take nearly all of the time.
+Measured on a 4-core virtual machine, which seals and opens the 64 KiB
+chunks of a file on all cores at once; a 1 GiB file sealed with `fast` took
+15 seconds each way. The rounds of the custom layer take nearly all of the
+time.
 
 ### Output size and padding
 
@@ -137,14 +167,18 @@ it is skipped.
 ## Live mode (encrypted folder)
 
 Live mode keeps a folder encrypted on disk and shows its decrypted view at a
-mountpoint, through FUSE on Linux. Programs work at the mountpoint as in any
-folder, with random reads and writes. It has been tested with SQLite
-(rollback journal and WAL modes); MySQL and PostgreSQL should work the same
-way but have not been tested yet. The encrypted folder holds only encrypted
-names and encrypted 4 KiB blocks (raw bytes, not text: 58 bytes of overhead
-per block).
+mountpoint, through FUSE on Linux (WinFsp on Windows, see
+[Windows](#windows)). Programs work at the mountpoint as in any folder, with
+random reads and writes. It has been tested with SQLite (rollback journal
+and WAL modes) and with MariaDB 10.11 (InnoDB: 50 000 rows, 2 000 separate
+commits, recovery after the server was killed mid-write, identical data
+after unmount and remount); MySQL and PostgreSQL should work the same way
+but have not been tested. The encrypted folder holds only encrypted names
+and encrypted 4 KiB blocks (raw bytes, not text: 58 bytes of overhead per
+block).
 
-It needs FUSE 3 (`fusermount3`, package `fuse3` on Debian and Ubuntu).
+On Linux it needs FUSE 3 (`fusermount3`, package `fuse3` on Debian and
+Ubuntu).
 
 Set up a folder once. It is created if missing and must be empty; the
 strength (default `fast`) is stored inside it, encrypted, and used for every
@@ -171,7 +205,8 @@ not change the encrypted folder itself while it is mounted.
 
 ### MySQL and MariaDB
 
-These steps have not been tested with a real MySQL or MariaDB server yet.
+These steps were tested with MariaDB 10.11 on Ubuntu 24.04; MySQL itself has
+not been tested.
 
 1. Mount with `--allow-other`, so that the `mysql` user (and root) can use
    the mount. When `cryptr mount` does not run as root, first add the line
@@ -259,15 +294,41 @@ it, slowed down only by Argon2id.
 Measured with `dd` (64 MiB in 1 MiB blocks, then 16 MiB in 4 KiB blocks) on
 a 4-core virtual machine whose disk takes about 1 GB/s directly:
 
-| Strength | Write (1 MiB blocks) | Read (caches dropped) | Write (4 KiB blocks) |
-|----------|----------------------|-----------------------|----------------------|
-| `fast`   | ~22 MB/s             | ~60 MB/s              | ~8 MB/s              |
-| `medium` | ~12 MB/s             | ~32 MB/s              | ~5 MB/s              |
+| Strength | Write (1 MiB blocks) | Read (after remount) | Write (4 KiB blocks) |
+|----------|----------------------|----------------------|----------------------|
+| `fast`   | ~160 MB/s            | ~150 MB/s            | ~20 MB/s             |
+| `medium` | ~120 MB/s            | ~100 MB/s            | ~13 MB/s             |
 
-Nearly all of the time goes into encrypting blocks (mostly the custom layer),
-not into FUSE, and one file is encrypted on one CPU core at a time. Every
-write re-encrypts each 4 KiB block it touches, so small writes cost more.
-`ultra` is slower still.
+Most of the time goes into encrypting blocks (mostly the custom layer). The
+blocks of a large read or write are encrypted on all CPU cores at once;
+every write re-encrypts each 4 KiB block it touches, so many small writes
+cost more. `ultra` is slower still. This is well below the plain disk: plan
+for it with busy databases.
+
+### Repairing after a crash
+
+A crash or power loss during an append can leave a file whose end is torn.
+Such a file is not lost: at the mountpoint it shows its readable part, all
+complete blocks before the tear, plus one more byte that fails to read with
+an I/O error, so copying or reading it to the end always ends in an error
+rather than looking complete. Changes to it are refused (only emptying it is
+allowed), and the mount prints one warning per damaged file opened.
+
+Fix such files with the folder unmounted:
+
+    ./cryptr repair -k my.key --dry-run /srv/vault   # only report
+    ./cryptr repair -k my.key /srv/vault
+
+`repair` checks every block of every file. It cuts a torn end back to the
+last block that opens, re-seals that block as the new end, fixes end
+markers a crash left behind, and empties files whose header was never
+completely written (they hold nothing). Before it changes a file it copies
+it to `/srv/vault.repair-DATE-TIME` next to the folder (`--backup DIR` to
+choose, `--no-backup` to skip). Damage it cannot fix is reported and left
+in place: blocks inside a file that do not decrypt, names that do not
+decrypt, and directories whose name key (dir IV) is damaged; these need a
+restore from a backup. It exits with status 1 while such damage remains, or
+when `--dry-run` found something to repair.
 
 ### Limits
 
@@ -285,11 +346,11 @@ write re-encrypts each 4 KiB block it touches, so small writes cost more.
   In these cases programs read older but genuine data of that file (or the
   content of the other file), not an error.
 - Writes are not crash-atomic. After a crash or power loss during a write,
-  the block being written may be incomplete. When that block was the last
-  one of the file, the whole file can become unreadable (I/O error);
-  otherwise that block reads as an I/O error. Restore such a file from a
-  backup: keep backups. A damaged file can always be deleted (and, when
-  mounted without `--allow-other`, also emptied with `truncate -s 0`).
+  the block being written may be incomplete; see
+  [Repairing after a crash](#repairing-after-a-crash). A block inside a file
+  that was torn reads as an I/O error: restore that file from a backup, so
+  keep backups. A damaged file can always be deleted (and, when mounted
+  without `--allow-other`, also emptied with `truncate -s 0`).
 - Symbolic links, hard links, special files and extended attributes are not
   supported (the calls fail with "Operation not supported"). Names are at
   most 175 bytes long.
@@ -298,11 +359,39 @@ write re-encrypts each 4 KiB block it touches, so small writes cost more.
 - Visible on disk: the number of files and directories, the tree structure,
   file sizes, approximate name lengths, timestamps, owners and permissions.
 
+## Windows
+
+Backup mode works on Windows as on Linux, with `cryptr.exe`; backups sealed
+on one system open on the other.
+
+Live mode needs [WinFsp](https://winfsp.dev) (free; install it once). Mount
+an encrypted folder on a free drive letter, or on a folder that does not
+exist yet:
+
+    cryptr init  -k my.key D:\vault
+    cryptr mount -k my.key D:\vault X:
+
+`mount` runs until you press Ctrl-C in its window (`cryptr umount` only
+explains this on Windows); to keep it running, start it as a service, for
+example with the Windows Task Scheduler or a service wrapper, with the
+password from `--password-file` on a protected location. A folder can be
+moved between Linux and Windows. Not yet supported there: `--allow-other`
+(WinFsp shows the drive to the user who mounted it).
+
+The Windows live mode uses a path-based file system (through cgofuse)
+instead of the Linux one. On Linux, that same code passes the shared mount
+tests, SQLite included (see [Tests](#tests)), but it has **not yet been
+tested on a real Windows machine**: try it on yours before relying on it.
+
 ## Security notes
 
 - The real protection comes from the two standard authenticated ciphers,
   AES-256-GCM and XChaCha20-Poly1305 (from Go's standard libraries and
   `golang.org/x/crypto`), and from the secrecy of the key file and password.
+  Live blocks use AES-256 as XAES-256-GCM (c2sp.org/XAES-256-GCM), whose
+  192-bit random nonces stay safe however often a busy database file is
+  rewritten (plain AES-GCM with random 96-bit nonces would have to stop after
+  about 4 billion writes per file).
 - The custom layer and the absence of a file signature make an attacker's job
   harder, but they are not secret once the program is distributed: the
   algorithm can be recovered by reverse engineering, and the design assumes

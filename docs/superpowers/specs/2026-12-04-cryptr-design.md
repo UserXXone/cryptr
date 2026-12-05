@@ -180,3 +180,23 @@ kütüphanesi.
   (ters çevrilebilir, anahtara bağlı, sabit zamanlı olmak şartıyla).
 - Başlık ve anahtar dosyası bayt düzeni (sabit imza içermemek şartıyla).
 - CLI bayrak adları ve hata mesajları.
+
+## 13. Ek: sürüm 2 (2026-12-05)
+
+Kullanıcının kararları (2026-12-04 gecesi):
+
+- **Biçim v2, v1 desteği yok.** Henüz müşteri olmadığı için eski biçimle şifrelenmiş
+  yedekler ve klasörler açılmaz; anahtar dosyaları aynı kalır.
+- **Hız:** özel katman 64 bitlik kelimelerle çalışır (bayt bayt yerine); parçalar ve
+  bloklar tüm çekirdeklerde paralel şifrelenir. Tur aralıkları değişmedi.
+- **Yoğun veritabanı:** canlı modda AES katmanı XAES-256-GCM'dir (192 bit rastgele
+  nonce); AES-GCM'nin dosya başına ~2^32 yazma sınırı kalkar.
+- **Yarım kalan dosya:** sağlam kısmı okunur, sonunda mutlaka G/Ç hatası verir (sessiz
+  kısalma yok); değişiklikler reddedilir. `cryptr repair` (klasör bağlı değilken)
+  yırtık sonu keser, önce yedek kopya alır; onaramadığını raporlar.
+- **Windows:** yedek modu ve canlı mod (WinFsp, cgofuse üzerinden, cgo gerekmez).
+  Gerçek Windows'ta henüz denenmedi; aynı kod Linux'ta libfuse ile test edilir.
+- **Lisans:** kapalı kaynak, tüm hakları saklı (LICENSE).
+
+§7'deki %10–30 hedefi hâlâ tutturulamıyor (canlı mod büyük yazmalarda ~160 MB/s,
+diskin ~1 GB/s'ine karşı); README bunu açıkça söyler.

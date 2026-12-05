@@ -241,8 +241,8 @@ func (r *repairer) file(cpath, path string) error {
 	newCS := blockOffset(g) + ctLen(g)
 	newSize := g*blockSize + int64(len(plains[g]))
 	if newCS < cs {
-		r.logf("%s: torn tail, %d damaged bytes at the end %s; the file now holds %d bytes",
-			path, cs-newCS, r.verb("cut off", "would be cut off"), newSize)
+		r.logf("%s: torn tail, %d damaged bytes at the end %s; the file %s %d bytes",
+			path, cs-newCS, r.verb("cut off", "would be cut off"), r.verb("now holds", "would hold"), newSize)
 	} else {
 		r.logf("%s: blocks with a wrong end marker %s", path, r.verb("re-sealed", "would be re-sealed"))
 	}
