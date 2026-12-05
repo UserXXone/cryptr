@@ -24,7 +24,7 @@ Commands:
   seal   -k KEYFILE -o OUTDIR [--strength fast|medium|ultra] [--min-length N]
          [--paranoid] [--remove-original] [--quiet] PATH...
         Encrypt files into text files in OUTDIR.
-  open   -k KEYFILE -o OUTDIR [--force] [--quiet] PATH...
+  open   -k KEYFILE -o OUTDIR [--force] [--quiet] [--keep-going] PATH...
         Decrypt sealed files into OUTDIR.
   init   -k KEYFILE [--strength fast|medium|ultra] DIR
         Make DIR (created if missing, must be empty) an encrypted folder.
@@ -263,6 +263,7 @@ func runOpen(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	pwFile := fs.String("password-file", "", "read the password from this file")
 	force := fs.Bool("force", false, "overwrite existing files")
 	quiet := fs.Bool("quiet", false, "do not log a line per file")
+	keepGoing := fs.Bool("keep-going", false, "report files that cannot be restored and go on with the others")
 	if err := parse(fs, args); err != nil {
 		return err
 	}
@@ -278,7 +279,12 @@ func runOpen(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}
 	ctx, stop := interruptContext()
 	defer stop()
-	n, err := backup.OpenPaths(master, fs.Args(), backup.OpenOptions{OutDir: *out, Force: *force, Log: stderr, Quiet: *quiet, Ctx: ctx})
+	n, err := backup.OpenPaths(master, fs.Args(), backup.OpenOptions{OutDir: *out, Force: *force, Log: stderr, Quiet: *quiet, Ctx: ctx, KeepGoing: *keepGoing})
+	var partial *backup.PartialError
+	if errors.As(err, &partial) {
+		fmt.Fprintf(stdout, "opened %d file(s)\n", n)
+		return err
+	}
 	if err != nil {
 		return interrupted(ctx, err, n, "opened")
 	}

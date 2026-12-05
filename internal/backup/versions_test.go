@@ -2,6 +2,7 @@ package backup
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -170,5 +171,41 @@ func TestOpenSameSealedFileTwice(t *testing.T) {
 	n, err := OpenPaths(m, []string{out, sealed}, OpenOptions{OutDir: dst})
 	if err != nil || n != 1 {
 		t.Fatalf("open: n=%d err=%v", n, err)
+	}
+}
+
+// TestOpenKeepGoing: with KeepGoing a damaged sealed file is reported and
+// skipped, the others are restored, and a PartialError counts the failure.
+func TestOpenKeepGoing(t *testing.T) {
+	m := testMaster(t)
+	src := t.TempDir()
+	for _, n := range []string{"a", "b", "c"} {
+		write(t, filepath.Join(src, n), []byte("content of "+n), 0o644, time.Now())
+	}
+	sealed := filepath.Join(t.TempDir(), "sealed")
+	if _, err := SealPaths(m, []string{src}, sealOpts(sealed)); err != nil {
+		t.Fatal(err)
+	}
+	es, _ := os.ReadDir(sealed)
+	bad := filepath.Join(sealed, es[1].Name())
+	data, _ := os.ReadFile(bad)
+	data[len(data)/2] ^= 1
+	if err := os.WriteFile(bad, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out := filepath.Join(t.TempDir(), "out")
+	if n, err := OpenPaths(m, []string{sealed}, OpenOptions{OutDir: out}); err == nil || n > 2 {
+		t.Fatalf("without KeepGoing: n=%d err=%v; want an error", n, err)
+	}
+	out = filepath.Join(t.TempDir(), "out")
+	var log bytes.Buffer
+	n, err := OpenPaths(m, []string{sealed}, OpenOptions{OutDir: out, KeepGoing: true, Log: &log})
+	var pe *PartialError
+	if n != 2 || !errors.As(err, &pe) || pe.Failed != 1 {
+		t.Fatalf("KeepGoing: n=%d err=%v", n, err)
+	}
+	if !strings.Contains(log.String(), "error: ") || !strings.Contains(log.String(), es[1].Name()) {
+		t.Fatalf("log does not name the damaged file: %s", log.String())
 	}
 }

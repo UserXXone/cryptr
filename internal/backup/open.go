@@ -22,6 +22,17 @@ type OpenOptions struct {
 	Log    io.Writer       // may be nil
 	Quiet  bool            // leave the per-file lines out of Log
 	Ctx    context.Context // nil means context.Background()
+	// KeepGoing reports a sealed file that cannot be restored on Log and
+	// goes on with the others; OpenPaths then returns a *PartialError.
+	KeepGoing bool
+}
+
+// PartialError is returned by OpenPaths with KeepGoing when some sealed
+// files could not be restored; the others were.
+type PartialError struct{ Failed int }
+
+func (e *PartialError) Error() string {
+	return fmt.Sprintf("%d sealed file(s) could not be restored (see the messages above)", e.Failed)
 }
 
 // sealedInput is one sealed file found among the inputs of OpenPaths.
@@ -36,7 +47,8 @@ type sealedInput struct {
 // hold the same stored name, only the one with the newest modification time
 // is restored and the others are reported on Log; if the newest time is
 // shared, it fails without restoring anything. Then it restores, stopping
-// at the first error.
+// at the first error. With KeepGoing, failures are logged and skipped
+// instead, and a *PartialError counts them at the end.
 func OpenPaths(master *[32]byte, paths []string, o OpenOptions) (int, error) {
 	vk := keys.VolumeKey(master, alphabetInfo)
 	alpha := textenc.Alphabet(vk)
@@ -45,18 +57,31 @@ func OpenPaths(master *[32]byte, paths []string, o OpenOptions) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	inputs := make([]sealedInput, len(files))
-	for i, p := range files {
+	failed := 0
+	// fail reports err and returns nil when going on, else err.
+	fail := func(err error) error {
+		if !o.KeepGoing || o.Ctx.Err() != nil {
+			return err
+		}
+		failed++
+		logf(o.Log, "error: %v", err)
+		return nil
+	}
+	inputs := make([]sealedInput, 0, len(files))
+	for _, p := range files {
 		if err := o.Ctx.Err(); err != nil {
 			return 0, err
 		}
 		meta, err := readHeader(o.Ctx, master, &alpha, p)
 		if err != nil {
-			return 0, pathError(p, err)
+			if err := fail(pathError(p, err)); err != nil {
+				return 0, err
+			}
+			continue
 		}
-		inputs[i] = sealedInput{path: p, meta: meta}
+		inputs = append(inputs, sealedInput{path: p, meta: meta})
 	}
-	winners, err := newestVersions(inputs, o.Log)
+	winners, err := newestVersions(inputs, o.Log, fail)
 	if err != nil {
 		return 0, err
 	}
@@ -66,9 +91,15 @@ func OpenPaths(master *[32]byte, paths []string, o OpenOptions) (int, error) {
 			return count, err
 		}
 		if err := openFile(master, &alpha, in, o); err != nil {
-			return count, pathError(in.path, err)
+			if err := fail(pathError(in.path, err)); err != nil {
+				return count, err
+			}
+			continue
 		}
 		count++
+	}
+	if failed > 0 {
+		return count, &PartialError{Failed: failed}
 	}
 	return count, nil
 }
@@ -204,8 +235,9 @@ func readHeader(ctx context.Context, master *[32]byte, alpha *[85]byte, path str
 
 // newestVersions keeps, for every stored name, the input with the newest
 // modification time, in input order, and logs a warning naming the sealed
-// files it skips. A tie for the newest time is an error.
-func newestVersions(inputs []sealedInput, log io.Writer) ([]sealedInput, error) {
+// files it skips. A tie for the newest time is an error, passed to fail: if
+// fail returns nil, that name is skipped and the others are kept.
+func newestVersions(inputs []sealedInput, log io.Writer, fail func(error) error) ([]sealedInput, error) {
 	byName := map[string][]int{}
 	for i, in := range inputs {
 		byName[in.meta.Name] = append(byName[in.meta.Name], i)
@@ -224,15 +256,24 @@ func newestVersions(inputs []sealedInput, log io.Writer) ([]sealedInput, error) 
 			}
 		}
 		var skipped []string
+		tie := false
 		for _, i := range idx {
 			if i == best {
 				continue
 			}
 			if inputs[i].meta.ModTime.Equal(inputs[best].meta.ModTime) {
-				return nil, fmt.Errorf("%s and %s both hold %q with the same modification time, so the newer one cannot be told; nothing was restored (open one of them on its own)",
+				err := fmt.Errorf("%s and %s both hold %q with the same modification time, so the newer one cannot be told; nothing was restored for it (open one of them on its own)",
 					inputs[best].path, inputs[i].path, in.meta.Name)
+				if err := fail(err); err != nil {
+					return nil, err
+				}
+				tie = true
+				break
 			}
 			skipped = append(skipped, inputs[i].path)
+		}
+		if tie {
+			continue
 		}
 		keep[best] = true
 		if len(skipped) > 0 {
